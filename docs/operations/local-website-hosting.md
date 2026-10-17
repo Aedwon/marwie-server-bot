@@ -26,6 +26,10 @@ node scripts/local_web_hosting.mjs check
 
 `CONTROL_BASE_URL` is the final public HTTPS origin. The Discord OAuth redirect URI must be exactly `<CONTROL_BASE_URL>/api/auth/callback`.
 
+Local production must set `CONTROL_WORKER_MODE=always_on` in both the web environment and the bot production environment. In this mode the always-running bot checks the durable Control queue about once per second and refreshes connected-guild snapshots about once per minute. Hosted Vercel/Neon rollback uses the backward-compatible `webhook` mode instead.
+
+When Control reads a stale or missing snapshot, `/api/guild-state` queues or reuses an internal refresh and returns HTTP `202` immediately. The browser retries once per second for a bounded window; the request is never held open waiting for the bot, and timeout leaves Control non-actionable with an explicit unavailable state.
+
 ## Cloudflare Tunnel
 
 Use a named tunnel, not a Quick Tunnel, because Discord OAuth requires a stable callback hostname. The public hostname should route only to:
@@ -63,6 +67,7 @@ Before treating local hosting as production, verify in order:
 4. Discord OAuth signs in and returns to `/api/auth/callback`.
 5. Control displays a fresh bot snapshot.
 6. One low-risk Control write is queued, consumed by the local bot, and reflected back in Control.
+7. After more than 60 seconds without a Discord wake webhook, Control still reports a fresh snapshot.
 
 Fresh-snapshot gating remains active. If the Mac or bot is offline, Control must fail safely instead of applying stale state.
 
