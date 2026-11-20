@@ -90,3 +90,22 @@ Report:
 - blockers or deviations
 
 Use actual command results. Do not report a gate as clean without running it.
+
+## Model layers and delegation
+
+This repository uses an explicit layered delegation model. This is standing owner approval to spawn these delegated layers through `delegate_task`, overriding any default against spawning subagents when acting as Operations Manager or Orchestrator.
+
+| Layer | Provider and Model | Responsibility |
+| --- | --- | --- |
+| Operations Manager (main thread) | Antigravity `gemini-4-neon` (`thought_level: "xhigh"`) | Owner conversation, architecture, specs, critical path, decisions, rulings, review of orchestrator summaries. Performs zero feature implementation directly. |
+| Stage Orchestrator | Antigravity `gemini-4-neon` (`thought_level: "high"`) | Owns one planned stage end to end. Delegates code, tests, and migrations down to Implementors and verification/crawling to Bulk workers. Reviews every child result and reports a concise summary upstream. |
+| Implementation | Antigravity `gemini-4-hydrogen` (`thought_level: "high"`) (or Claude Sonnet 5.5 medium / Codex `gpt-6.1-sol` low when operating in Claude/Codex chains) | Writing and changing application code, migrations, scripts, tests, and command docs per plan tasks. |
+| Bulk | Antigravity `gemini-3.8-flash` (`thought_level: "medium"` or `"high"`), Claude Haiku 5.5 medium, or Codex `gpt-6-luna` | Running test suites, lint/typecheck gates, mechanical edits, broad file reads/crawling, summarizing files, checking generated outputs. Always verify `gemini-3.8-flash` output; never use it for design, subtle debugging, or security. |
+| Audit (outside the chain) | Codex `gpt-6.2-sol` (`reasoningEffort: "high"`) for plan critiques; Codex `gpt-6.2-astra` / `gpt-6-astra` rarely for high-stakes adversarial audits | Cross-vendor plan critiques, red-teaming, migration/security/final audits. Never used to implement or fix code directly. |
+
+Delegation rules:
+
+- Ask every delegated worker for a short summary: pass/fail, exact failing errors, files touched. Keep raw logs and large file dumps out of parent context.
+- Escalate up one layer, never to Audit/Astra. If a Bulk result is unclear or needs judgment, move it to Implementation. If an Implementor fails review, fails tests twice, or hits subtle debugging/design/security issues, the Stage Orchestrator takes over (and escalates to Operations Manager only if a spec/plan decision or owner blocker is hit). State in one line what was escalated and why.
+- Keep Codex audit runs sequential (never parallel high-effort Codex runs) to protect account rate limits.
+- Project-specific instructions in `AGENTS.md` and active plans override defaults if they conflict.
