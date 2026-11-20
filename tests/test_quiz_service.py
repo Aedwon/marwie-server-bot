@@ -1,5 +1,7 @@
 from datetime import UTC, datetime
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from marwie_bot.features.quizzes.service import (
     QuizQuestionRecord,
     QuizService,
@@ -29,11 +31,13 @@ class FakeQuiz:
         options: tuple[str, str, str, str],
         correct_index: int,
         explanation: str | None,
+        *,
+        session: AsyncSession | None = None,
     ) -> QuizQuestionRecord:
         return self.question
 
     async def list_questions(
-        self, guild_id: int, *, active_only: bool = False
+        self, guild_id: int, *, active_only: bool = False, session: AsyncSession | None = None
     ) -> list[QuizQuestionRecord]:
         if guild_id != self.question.guild_id:
             return []
@@ -50,6 +54,8 @@ class FakeQuiz:
         options: tuple[str, str, str, str],
         correct_index: int,
         explanation: str | None,
+        *,
+        session: AsyncSession | None = None,
     ) -> QuizQuestionRecord | None:
         if guild_id != self.question.guild_id or question_id != self.question.id:
             return None
@@ -66,7 +72,7 @@ class FakeQuiz:
         return self.question
 
     async def set_question_active(
-        self, guild_id: int, question_id: int, active: bool
+        self, guild_id: int, question_id: int, active: bool, *, session: AsyncSession | None = None
     ) -> QuizQuestionRecord | None:
         if guild_id != self.question.guild_id or question_id != self.question.id:
             return None

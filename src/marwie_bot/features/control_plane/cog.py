@@ -10,15 +10,10 @@ import discord
 from discord.ext import commands
 
 from marwie_bot.config.settings import Settings
-from marwie_bot.db.session import Database
-from marwie_bot.features.ai_updates.repository import SQLAlchemyAIUpdatesRepository
+from marwie_bot.features.analytics.cog import refresh_voice_eligibility
 from marwie_bot.features.analytics.service import AnalyticsService
-from marwie_bot.features.configuration.provisioning import AutoSetupService
-from marwie_bot.features.configuration.repository import (
-    SQLAlchemyFeatureConfigRepository,
-    SQLAlchemyResourceRepository,
-)
-from marwie_bot.features.configuration.service import FeatureConfigService, ResourceService
+from marwie_bot.features.analytics.telemetry_collector import TelemetryCollector
+from marwie_bot.features.analytics.telemetry_filter import ListenerEligibilityCache
 from marwie_bot.features.control_plane.domain import ControlActionRecord, ControlActionType
 from marwie_bot.features.control_plane.executor import ActionRejected, ControlActionExecutor
 from marwie_bot.features.control_plane.notification_panel import (
@@ -30,14 +25,12 @@ from marwie_bot.features.control_plane.page_save_executor import PageSaveExecuto
 from marwie_bot.features.control_plane.repository import SQLAlchemyControlRepository
 from marwie_bot.features.control_plane.snapshot import GuildSnapshotBuilder
 from marwie_bot.features.control_plane.validation import validate_action_payload
-from marwie_bot.features.quizzes.repository import SQLAlchemyQuizRepository
-from marwie_bot.features.quizzes.service import QuizService
-from marwie_bot.features.reputation.repository import SQLAlchemyReputationRepository
-from marwie_bot.features.reputation.service import ReputationService
-from marwie_bot.features.tickets.repository import SQLAlchemyTicketRepository
-from marwie_bot.features.tickets.service import TicketService
+from marwie_bot.runtime import require_runtime
 
 logger = logging.getLogger(__name__)
+
+_CONTROL_POLL_SECONDS = 1.0
+_CONTROL_HEARTBEAT_SECONDS = 60.0
 
 _QUIZ_SCHEDULER_ACTIONS = {
     ControlActionType.SET_RESOURCE,
@@ -48,6 +41,17 @@ _QUIZ_SCHEDULER_ACTIONS = {
     ControlActionType.ADD_QUIZ_QUESTION,
     ControlActionType.SET_QUIZ_QUESTION_ENABLED,
 }
+
+_TELEMETRY_FILTER_ACTIONS = frozenset(
+    {
+        ControlActionType.SET_FEATURE,
+        ControlActionType.SET_RESOURCE,
+        ControlActionType.CLEAR_RESOURCE,
+        ControlActionType.APPLY_AUTO_SETUP,
+        ControlActionType.APPLY_MAPPING_SUGGESTIONS,
+        ControlActionType.SET_LOG_EXCLUSIONS,
+    }
+)
 
 
 class QuizScheduler(Protocol):
@@ -70,18 +74,25 @@ class ControlPlaneCog(commands.Cog):
         repository: SQLAlchemyControlRepository,
         executor: ControlActionExecutor,
         snapshots: GuildSnapshotBuilder,
+        analytics: AnalyticsService | None = None,
+        telemetry_filter: ListenerEligibilityCache | None = None,
+        telemetry_collector: TelemetryCollector | None = None,
     ) -> None:
         self.bot = bot
         self.settings = settings
         self.repository = repository
         self.executor = executor
         self.snapshots = snapshots
-        self.analytics = AnalyticsService(repository.database)
+        self.analytics = analytics or AnalyticsService(repository.database)
+        self.telemetry_filter = telemetry_filter
+        self.telemetry_collector = telemetry_collector
         self.page_saves = PageSaveExecutor(bot=bot, executor=executor, snapshots=snapshots)
         self.worker_id = f"rob-bot:{_worker_version()}"
         self._drain_lock = asyncio.Lock()
         self._startup_lock = asyncio.Lock()
         self._ready_initialized = False
+        self._control_task: asyncio.Task[None] | None = None
+        self._next_snapshot_heartbeat = 0.0
 
     async def _refresh_snapshot(self, guild_id: int) -> None:
         guild = self.bot.get_guild(guild_id)
@@ -100,7 +111,7 @@ class ControlPlaneCog(commands.Cog):
             for emoji in guild.emojis
             if bool(getattr(emoji, "available", True))
         ]
-        snapshot["analytics"] = (await self.analytics.weekly(guild.id)).to_snapshot()
+        snapshot["analytics"] = (await self.analytics.dashboard(guild.id)).to_snapshot()
         snapshot["meta"] = {
             **dict(snapshot.get("meta") or {}),
             "page_revisions": build_page_revisions(snapshot),
@@ -155,6 +166,20 @@ class ControlPlaneCog(commands.Cog):
         if cog is not None and hasattr(cog, "notify_scheduler"):
             cast(QuizScheduler, cog).notify_scheduler(action.guild_id)
 
+    @staticmethod
+    def _affects_telemetry_filter(action: ControlActionRecord) -> bool:
+        if action.action_type in _TELEMETRY_FILTER_ACTIONS:
+            return True
+        return action.action_type is ControlActionType.SAVE_PAGE
+
+    async def _refresh_voice_eligibility(self, action: ControlActionRecord) -> None:
+        if self._affects_telemetry_filter(action):
+            collector = getattr(self, "telemetry_collector", None)
+            guild = self.bot.get_guild(action.guild_id) if collector is not None else None
+            await refresh_voice_eligibility(
+                getattr(self, "telemetry_filter", None), collector, action.guild_id, guild
+            )
+
     async def _execute_snapshot_refresh(self, action: ControlActionRecord) -> dict[str, Any]:
         guild = self.bot.get_guild(action.guild_id)
         if guild is None:
@@ -206,6 +231,7 @@ class ControlPlaneCog(commands.Cog):
         else:
             await self.repository.complete(action.id, result)
             self._notify_runtime_schedulers(action)
+            await self._refresh_voice_eligibility(action)
 
         if not refresh_after_action:
             return
@@ -230,6 +256,53 @@ class ControlPlaneCog(commands.Cog):
                 await self._process_action(action)
                 processed += 1
 
+    async def _run_control_cycle(self, *, now: float) -> None:
+        processed = await self._drain_actions()
+        if processed:
+            logger.info("Control always-on drain complete processed=%s", processed)
+        if now < self._next_snapshot_heartbeat:
+            return
+        self._next_snapshot_heartbeat = now + _CONTROL_HEARTBEAT_SECONDS
+        for guild in self.bot.guilds:
+            try:
+                await self._refresh_snapshot(guild.id)
+            except Exception:
+                logger.exception(
+                    "Could not publish periodic control snapshot guild_id=%s", guild.id
+                )
+
+    async def _control_worker_loop(self) -> None:
+        while True:
+            try:
+                now = asyncio.get_running_loop().time()
+                await self._run_control_cycle(now=now)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Control always-on worker iteration failed")
+            await asyncio.sleep(_CONTROL_POLL_SECONDS)
+
+    def _ensure_control_worker(self) -> None:
+        if (
+            not self.settings.enable_background_tasks
+            or self.settings.control_worker_mode != "always_on"
+        ):
+            return
+        task = self._control_task
+        if task is not None and not task.done():
+            return
+        loop = asyncio.get_running_loop()
+        self._next_snapshot_heartbeat = loop.time() + _CONTROL_HEARTBEAT_SECONDS
+        self._control_task = loop.create_task(
+            self._control_worker_loop(), name="rob-control-worker"
+        )
+
+    async def cog_unload(self) -> None:
+        task = self._control_task
+        self._control_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
     async def _initialize_ready(self) -> None:
         if not self.settings.enable_background_tasks:
             return
@@ -246,7 +319,10 @@ class ControlPlaneCog(commands.Cog):
                         "Could not publish initial control snapshot guild_id=%s", guild.id
                     )
             self._ready_initialized = True
-            if self.settings.control_wake_webhook_id is None:
+            if (
+                self.settings.control_worker_mode == "webhook"
+                and self.settings.control_wake_webhook_id is None
+            ):
                 logger.warning(
                     "CONTROL_WAKE_WEBHOOK_ID is not configured; browser actions will only drain at bot startup"
                 )
@@ -254,6 +330,7 @@ class ControlPlaneCog(commands.Cog):
     @commands.Cog.listener()
     async def on_ready(self) -> None:
         await self._initialize_ready()
+        self._ensure_control_worker()
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
@@ -274,52 +351,42 @@ class ControlPlaneCog(commands.Cog):
 
 
 async def setup(bot: commands.Bot) -> None:
-    database = getattr(bot, "database", None)
-    settings = getattr(bot, "settings", None)
-    if not isinstance(database, Database):
-        raise RuntimeError("Database is not initialized before loading ControlPlaneCog")
-    if not isinstance(settings, Settings):
-        raise RuntimeError("Settings are not initialized before loading ControlPlaneCog")
-
-    resource_repository = SQLAlchemyResourceRepository(database)
-    feature_repository = SQLAlchemyFeatureConfigRepository(database)
-    resources = ResourceService(resource_repository)
-    features = FeatureConfigService(feature_repository)
-    provisioner = AutoSetupService(resources)
-    tickets = TicketService(SQLAlchemyTicketRepository(database))
-    reputation = ReputationService(SQLAlchemyReputationRepository(database))
-    quizzes = QuizService(SQLAlchemyQuizRepository(database))
-    ai_sources = SQLAlchemyAIUpdatesRepository(database)
-    control = SQLAlchemyControlRepository(database)
+    runtime = require_runtime(bot, "ControlPlaneCog")
 
     executor = ControlActionExecutor(
         bot=bot,
-        settings=settings,
-        resources=resources,
-        features=features,
-        provisioner=provisioner,
-        tickets=tickets,
-        reputation=reputation,
-        quizzes=quizzes,
-        ai_sources=ai_sources,
-        control=control,
+        settings=runtime.settings,
+        resources=runtime.resources,
+        features=runtime.features,
+        provisioner=runtime.provisioner,
+        tickets=runtime.tickets,
+        reputation=runtime.reputation,
+        quizzes=runtime.quizzes,
+        ai_sources=runtime.ai_sources,
+        control=runtime.control,
+        role_sync=runtime.reputation_role_sync,
+        job_state=runtime.job_state,
+        ticket_panel_opener_getter=lambda: runtime.ticket_panel_opener,
     )
     snapshots = GuildSnapshotBuilder(
-        resources=resources,
-        features=features,
-        tickets=tickets,
-        ai_sources=ai_sources,
-        control=control,
-        provisioner=provisioner,
-        settings=settings,
-        quizzes=quizzes,
+        resources=runtime.resources,
+        features=runtime.features,
+        tickets=runtime.tickets,
+        ai_sources=runtime.ai_sources,
+        control=runtime.control,
+        provisioner=runtime.provisioner,
+        settings=runtime.settings,
+        quizzes=runtime.quizzes,
     )
     await bot.add_cog(
         ControlPlaneCog(
             bot=bot,
-            settings=settings,
-            repository=control,
+            settings=runtime.settings,
+            repository=runtime.control,
             executor=executor,
             snapshots=snapshots,
+            analytics=runtime.analytics,
+            telemetry_filter=runtime.telemetry_filter,
+            telemetry_collector=runtime.telemetry_collector,
         )
     )

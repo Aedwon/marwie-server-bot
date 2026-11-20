@@ -3,7 +3,10 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
 
 _TICKET_KEY = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _ACTIVE = {"open", "claimed"}
@@ -35,14 +38,22 @@ class TicketRecord:
 
 class TicketRepository(Protocol):
     async def list_types(
-        self, guild_id: int, *, enabled_only: bool = True
+        self, guild_id: int, *, enabled_only: bool = True, session: AsyncSession | None = None
     ) -> list[TicketTypeRecord]: ...
 
     async def upsert_type(
-        self, guild_id: int, key: str, label: str, description: str
+        self,
+        guild_id: int,
+        key: str,
+        label: str,
+        description: str,
+        *,
+        session: AsyncSession | None = None,
     ) -> TicketTypeRecord: ...
 
-    async def disable_type(self, guild_id: int, key: str) -> bool: ...
+    async def disable_type(
+        self, guild_id: int, key: str, *, session: AsyncSession | None = None
+    ) -> bool: ...
 
     async def find_active_for_user(self, guild_id: int, opener_id: int) -> TicketRecord | None: ...
 
@@ -68,12 +79,22 @@ class TicketService:
         self.repository = repository
 
     async def list_types(
-        self, guild_id: int, *, enabled_only: bool = True
+        self, guild_id: int, *, enabled_only: bool = True, session: AsyncSession | None = None
     ) -> list[TicketTypeRecord]:
+        if session is not None:
+            return await self.repository.list_types(
+                guild_id, enabled_only=enabled_only, session=session
+            )
         return await self.repository.list_types(guild_id, enabled_only=enabled_only)
 
     async def upsert_type(
-        self, guild_id: int, key: str, label: str, description: str
+        self,
+        guild_id: int,
+        key: str,
+        label: str,
+        description: str,
+        *,
+        session: AsyncSession | None = None,
     ) -> TicketTypeRecord:
         normalized_key = key.strip().lower()
         normalized_label = label.strip()
@@ -85,11 +106,17 @@ class TicketService:
         if not normalized_description:
             raise ValueError("Ticket type description is required.")
         return await self.repository.upsert_type(
-            guild_id, normalized_key, normalized_label[:80], normalized_description[:200]
+            guild_id,
+            normalized_key,
+            normalized_label[:80],
+            normalized_description[:200],
+            session=session,
         )
 
-    async def disable_type(self, guild_id: int, key: str) -> bool:
-        return await self.repository.disable_type(guild_id, key.strip().lower())
+    async def disable_type(
+        self, guild_id: int, key: str, *, session: AsyncSession | None = None
+    ) -> bool:
+        return await self.repository.disable_type(guild_id, key.strip().lower(), session=session)
 
     async def active_for_user(self, guild_id: int, opener_id: int) -> TicketRecord | None:
         ticket = await self.repository.find_active_for_user(guild_id, opener_id)

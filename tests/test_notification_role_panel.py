@@ -173,9 +173,9 @@ class _SnapshotBuilder:
 
 
 class _SnapshotAnalytics:
-    async def weekly(self, guild_id: int) -> object:
+    async def dashboard(self, guild_id: int) -> object:
         assert guild_id == 123
-        return SimpleNamespace(to_snapshot=lambda: {})
+        return SimpleNamespace(to_snapshot=dict)
 
 
 class _SnapshotRepository:

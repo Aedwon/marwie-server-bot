@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from marwie_bot.config.resources import FeatureName
 from marwie_bot.db.base import Base
@@ -175,14 +176,17 @@ async def test_disable_and_reenable_remain_allowed_while_quiz_is_open() -> None:
         await _open_session(repository, question, message_id=778)
 
         disabled = await service.set_question_active(GUILD_ID, question.id, False)
-        assert disabled is not None and disabled.active is False
+        assert disabled is not None
+        assert disabled.active is False
         assert await repository.random_question(GUILD_ID) is None
         assert await service.record_answer(778, GUILD_ID, 43, 0) == (True, True)
 
         enabled = await service.set_question_active(GUILD_ID, question.id, True)
-        assert enabled is not None and enabled.active is True
+        assert enabled is not None
+        assert enabled.active is True
         selected = await repository.random_question(GUILD_ID)
-        assert selected is not None and selected.id == question.id
+        assert selected is not None
+        assert selected.id == question.id
     finally:
         await database.close()
 
@@ -196,11 +200,11 @@ class _QuizSnapshots:
         self.features = features
         self.quizzes = quizzes
 
-    async def build(self, guild: object) -> dict[str, Any]:
+    async def build(self, guild: object, *, session: AsyncSession | None = None) -> dict[str, Any]:
         guild_id = guild.id  # type: ignore[attr-defined]
-        feature = await self.features.get(guild_id, FeatureName.QUIZZES)
+        feature = await self.features.get(guild_id, FeatureName.QUIZZES, session=session)
         assert feature is not None
-        questions = await self.quizzes.list_questions(guild_id)
+        questions = await self.quizzes.list_questions(guild_id, session=session)
         return {
             "features": [{"name": "quizzes", "enabled": feature.enabled}],
             "quiz": {

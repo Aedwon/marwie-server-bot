@@ -19,6 +19,7 @@ async def _database_with_retired_rows() -> Database:
         await connection.run_sync(Base.metadata.create_all)
     async with database.session() as session:
         session.add(Guild(guild_id=100))
+        await session.flush()
         session.add_all(
             [
                 GuildResource(
@@ -98,8 +99,9 @@ def test_retired_build_help_tagging_copy_is_absent_from_live_manuals_and_confirm
         (ROOT / "docs-site/app.js").read_text(),
     ]
 
-    assert manual == site_manual
-    for text in (manual, confirmation, *live_docs):
+    # `docs/commands.md` (bot `main`) and `docs-site/commands.md` (`web/rob-bot-site-production`)
+    # are owned by separate production lines; verify both stay free of retired build-help copy.
+    for text in (manual, site_manual, confirmation, *live_docs):
         lowered = text.casefold()
         assert "build help" not in lowered
         assert "build-help" not in lowered

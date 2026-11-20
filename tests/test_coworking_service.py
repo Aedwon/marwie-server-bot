@@ -18,7 +18,14 @@ class FakePomodoros:
         self.current = PomodoroRecord(1, guild_id, user_id, channel_id, ends_at, "active")
         return self.current
 
-    async def stop(self, session_id: int, status: str) -> PomodoroRecord | None:
+    async def stop(
+        self,
+        session_id: int,
+        status: str,
+        *,
+        completed_at: datetime | None = None,
+        delivery_status: str | None = None,
+    ) -> PomodoroRecord | None:
         if self.current is None:
             return None
         self.current = PomodoroRecord(

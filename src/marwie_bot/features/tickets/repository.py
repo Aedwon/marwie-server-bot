@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import UTC, datetime
+from typing import cast
 
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.engine import CursorResult
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from marwie_bot.db.models import Ticket, TicketEvent, TicketType
 from marwie_bot.db.session import Database
@@ -36,24 +40,34 @@ class SQLAlchemyTicketRepository:
         )
 
     async def list_types(
-        self, guild_id: int, *, enabled_only: bool = True
+        self, guild_id: int, *, enabled_only: bool = True, session: AsyncSession | None = None
     ) -> list[TicketTypeRecord]:
-        async with self.database.session() as session:
+        async with (
+            self.database.read_session() if session is None else nullcontext(session)
+        ) as active_session:
             statement = select(TicketType).where(TicketType.guild_id == guild_id)
             if enabled_only:
                 statement = statement.where(TicketType.enabled.is_(True))
             statement = statement.order_by(TicketType.label)
-            models = (await session.execute(statement)).scalars().all()
+            models = (await active_session.execute(statement)).scalars().all()
             return [self._type_record(model) for model in models]
 
     async def upsert_type(
-        self, guild_id: int, key: str, label: str, description: str
+        self,
+        guild_id: int,
+        key: str,
+        label: str,
+        description: str,
+        *,
+        session: AsyncSession | None = None,
     ) -> TicketTypeRecord:
-        async with self.database.session() as session:
+        async with (
+            self.database.unit_of_work() if session is None else nullcontext(session)
+        ) as active_session:
             statement = select(TicketType).where(
                 TicketType.guild_id == guild_id, TicketType.key == key
             )
-            model = (await session.execute(statement)).scalar_one_or_none()
+            model = (await active_session.execute(statement)).scalar_one_or_none()
             if model is None:
                 model = TicketType(
                     guild_id=guild_id,
@@ -62,29 +76,32 @@ class SQLAlchemyTicketRepository:
                     description=description,
                     enabled=True,
                 )
-                session.add(model)
+                active_session.add(model)
             else:
                 model.label = label
                 model.description = description
                 model.enabled = True
-            await session.commit()
-            await session.refresh(model)
+            await active_session.flush()
             return self._type_record(model)
 
-    async def disable_type(self, guild_id: int, key: str) -> bool:
-        async with self.database.session() as session:
+    async def disable_type(
+        self, guild_id: int, key: str, *, session: AsyncSession | None = None
+    ) -> bool:
+        async with (
+            self.database.unit_of_work() if session is None else nullcontext(session)
+        ) as active_session:
             statement = select(TicketType).where(
                 TicketType.guild_id == guild_id, TicketType.key == key
             )
-            model = (await session.execute(statement)).scalar_one_or_none()
+            model = (await active_session.execute(statement)).scalar_one_or_none()
             if model is None:
                 return False
             model.enabled = False
-            await session.commit()
+            await active_session.flush()
             return True
 
     async def find_active_for_user(self, guild_id: int, opener_id: int) -> TicketRecord | None:
-        async with self.database.session() as session:
+        async with self.database.read_session() as session:
             statement = (
                 select(Ticket)
                 .where(
@@ -101,7 +118,7 @@ class SQLAlchemyTicketRepository:
     async def create(
         self, guild_id: int, channel_id: int, opener_id: int, type_key: str
     ) -> TicketRecord:
-        async with self.database.session() as session:
+        async with self.database.unit_of_work() as session:
             model = Ticket(
                 guild_id=guild_id,
                 channel_id=channel_id,
@@ -120,12 +137,11 @@ class SQLAlchemyTicketRepository:
                     detail=type_key,
                 )
             )
-            await session.commit()
-            await session.refresh(model)
+            await session.flush()
             return self._record(model)
 
     async def get_by_channel(self, channel_id: int) -> TicketRecord | None:
-        async with self.database.session() as session:
+        async with self.database.read_session() as session:
             model = (
                 await session.execute(select(Ticket).where(Ticket.channel_id == channel_id))
             ).scalar_one_or_none()
@@ -138,23 +154,25 @@ class SQLAlchemyTicketRepository:
         actor_id: int | None,
         detail: str | None = None,
     ) -> TicketRecord | None:
-        async with self.database.session() as session:
-            model = (
-                await session.execute(select(Ticket).where(Ticket.channel_id == channel_id))
-            ).scalar_one_or_none()
-            if model is None:
+        conditions = [Ticket.channel_id == channel_id]
+        values: dict[str, str | int | datetime | None] = {"status": status}
+        if status == "claimed":
+            conditions.append(Ticket.status.in_(("open", "claimed")))
+            values["claimed_by"] = actor_id
+        elif status == "closed":
+            conditions.append(Ticket.status.in_(("open", "claimed")))
+            values.update(closed_by=actor_id, close_reason=detail, closed_at=datetime.now(UTC))
+        elif status == "open":
+            conditions.append(Ticket.status == "closed")
+            values.update(closed_by=None, close_reason=None, closed_at=None)
+
+        async with self.database.unit_of_work() as session:
+            result = await session.execute(update(Ticket).where(*conditions).values(**values))
+            if cast(CursorResult[tuple[()]], result).rowcount != 1:
                 return None
-            model.status = status
-            if status == "claimed":
-                model.claimed_by = actor_id
-            elif status == "closed":
-                model.closed_by = actor_id
-                model.close_reason = detail
-                model.closed_at = datetime.now(UTC)
-            elif status == "open":
-                model.closed_by = None
-                model.close_reason = None
-                model.closed_at = None
+            model = (
+                await session.scalars(select(Ticket).where(Ticket.channel_id == channel_id))
+            ).one()
             session.add(
                 TicketEvent(
                     ticket_id=model.id,
@@ -164,12 +182,11 @@ class SQLAlchemyTicketRepository:
                     detail=detail,
                 )
             )
-            await session.commit()
-            await session.refresh(model)
+            await session.flush()
             return self._record(model)
 
     async def mark_deleted(self, channel_id: int) -> TicketRecord | None:
-        async with self.database.session() as session:
+        async with self.database.unit_of_work() as session:
             model = (
                 await session.execute(select(Ticket).where(Ticket.channel_id == channel_id))
             ).scalar_one_or_none()
@@ -187,6 +204,5 @@ class SQLAlchemyTicketRepository:
                     detail="Discord channel was deleted.",
                 )
             )
-            await session.commit()
-            await session.refresh(model)
+            await session.flush()
             return self._record(model)

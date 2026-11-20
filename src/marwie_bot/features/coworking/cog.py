@@ -3,25 +3,25 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import suppress
-from datetime import UTC, datetime
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
 
 from marwie_bot.config.resources import FeatureName, ResourceKey
-from marwie_bot.db.session import Database
-from marwie_bot.features.configuration.repository import (
-    SQLAlchemyFeatureConfigRepository,
-    SQLAlchemyResourceRepository,
-)
+from marwie_bot.db.types import utc_now
 from marwie_bot.features.configuration.service import FeatureConfigService, ResourceService
 from marwie_bot.features.coworking.repository import SQLAlchemyPomodoroRepository
 from marwie_bot.features.coworking.service import CoworkingService
+from marwie_bot.runtime import require_runtime
+from marwie_bot.shared.errors import is_ambiguous_discord_http_error
 
 logger = logging.getLogger(__name__)
 
 _ERROR_RETRY_SECONDS = 15 * 60
+_DELIVERY_RETRY_SECONDS = 30
+_MAX_DELIVERY_ATTEMPTS = 3
 
 
 class CoworkingCog(commands.Cog):
@@ -42,6 +42,7 @@ class CoworkingCog(commands.Cog):
         self.repository = repository
         self.resources = resources
         self.features = features
+        self._retry_attempts: dict[int, int] = {}
         self._timer_wake = asyncio.Event()
         self._timer_task: asyncio.Task[None] | None = None
         if getattr(getattr(bot, "settings", None), "enable_background_tasks", True):
@@ -151,15 +152,62 @@ class CoworkingCog(commands.Cog):
         )
 
     async def _complete_due_timers(self) -> None:
-        for record in await self.repository.due(datetime.now(UTC)):
-            guild = self.bot.get_guild(record.guild_id)
-            channel = guild.get_channel(record.channel_id) if guild else None
-            if isinstance(channel, discord.abc.Messageable):
-                try:
-                    await channel.send(f"<@{record.user_id}> focus session complete.")
-                except discord.HTTPException as error:
-                    logger.warning("Could not post Pomodoro completion %s: %s", record.id, error)
-            await self.repository.stop(record.id, "completed")
+        due = await self.repository.due(utc_now())
+        retry_ids = tuple(self._retry_attempts)
+        retries = await self.repository.list_retryable_completions(retry_ids)
+        for session_id in set(retry_ids).difference(record.id for record in retries):
+            self._retry_attempts.pop(session_id, None)
+
+        for record in (*due, *retries):
+            try:
+                guild = self.bot.get_guild(record.guild_id)
+                channel = guild.get_channel(record.channel_id) if guild else None
+                if record.status == "completed":
+                    if not await self.repository.claim_failed_retry(record.id):
+                        continue
+                elif not await self.repository.claim_due(record.id, completed_at=utc_now()):
+                    continue
+
+                attempt = self._retry_attempts.pop(record.id, 0) + 1
+                delivery_status = "failed"
+                retry = False
+                if isinstance(channel, discord.abc.Messageable):
+                    try:
+                        await channel.send(
+                            f"<@{record.user_id}> focus session complete.",
+                            nonce=f"pomo-done-{record.id}",
+                        )
+                    except (
+                        discord.HTTPException,
+                        TimeoutError,
+                        aiohttp.ClientError,
+                        OSError,
+                    ) as error:
+                        if isinstance(
+                            error, discord.HTTPException
+                        ) and not is_ambiguous_discord_http_error(error):
+                            logger.warning(
+                                "Could not post Pomodoro completion %s: %s", record.id, error
+                            )
+                            retry = attempt < _MAX_DELIVERY_ATTEMPTS
+                        else:
+                            logger.warning(
+                                "Pomodoro completion delivery uncertain for timer %s: %s",
+                                record.id,
+                                error,
+                            )
+                            delivery_status = "interrupted"
+                    else:
+                        delivery_status = "sent"
+                await self.repository.set_delivery_status(record.id, delivery_status)
+                if retry:
+                    self._retry_attempts[record.id] = attempt
+            except Exception:
+                logger.exception(
+                    "Pomodoro completion failed for timer %s in guild %s",
+                    record.id,
+                    record.guild_id,
+                )
 
     async def _timer_worker(self) -> None:
         await self.bot.wait_until_ready()
@@ -170,31 +218,29 @@ class CoworkingCog(commands.Cog):
                 next_end = await self.repository.next_active_end()
             except Exception:
                 logger.exception("Pomodoro deadline worker failed")
-                try:
+                with suppress(TimeoutError):
                     await asyncio.wait_for(self._timer_wake.wait(), timeout=_ERROR_RETRY_SECONDS)
-                except TimeoutError:
-                    pass
                 continue
 
             if self._timer_wake.is_set():
                 continue
-            if next_end is None:
+            delay = max(0.0, (next_end - utc_now()).total_seconds()) if next_end else None
+            if self._retry_attempts:
+                delay = (
+                    _DELIVERY_RETRY_SECONDS
+                    if delay is None
+                    else min(delay, _DELIVERY_RETRY_SECONDS)
+                )
+            if delay is None:
                 await self._timer_wake.wait()
                 continue
 
-            delay = max(0.0, (next_end - datetime.now(UTC)).total_seconds())
-            try:
+            with suppress(TimeoutError):
                 await asyncio.wait_for(self._timer_wake.wait(), timeout=delay)
-            except TimeoutError:
-                pass
 
 
 async def setup(bot: commands.Bot) -> None:
-    database = getattr(bot, "database", None)
-    if not isinstance(database, Database):
-        raise RuntimeError("Database is not initialized before loading CoworkingCog")
-    repository = SQLAlchemyPomodoroRepository(database)
+    runtime = require_runtime(bot, "CoworkingCog")
+    repository = SQLAlchemyPomodoroRepository(runtime.database)
     service = CoworkingService(repository)
-    resources = ResourceService(SQLAlchemyResourceRepository(database))
-    features = FeatureConfigService(SQLAlchemyFeatureConfigRepository(database))
-    await bot.add_cog(CoworkingCog(bot, service, repository, resources, features))
+    await bot.add_cog(CoworkingCog(bot, service, repository, runtime.resources, runtime.features))

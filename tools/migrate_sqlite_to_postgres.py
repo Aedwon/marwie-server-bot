@@ -160,10 +160,7 @@ def _convert_value(value: Any, data_type: str) -> Any:
     if value is None:
         return None
     if data_type in _JSON_TYPES:
-        if isinstance(value, str):
-            parsed = json.loads(value)
-        else:
-            parsed = value
+        parsed = json.loads(value) if isinstance(value, str) else value
         # asyncpg's native JSON codec accepts JSON text.
         return json.dumps(parsed, sort_keys=True, separators=(",", ":"))
     if data_type == "boolean":
@@ -427,6 +424,12 @@ def _write_report(path: Path, payload: dict[str, Any]) -> None:
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
+def _persist_report(raw_path: str, payload: dict[str, Any]) -> Path:
+    report_path = Path(raw_path).expanduser()
+    _write_report(report_path, payload)
+    return report_path
+
+
 async def main() -> int:
     parser = argparse.ArgumentParser(
         description="Safely migrate Rob-bot's SQLite database to an empty PostgreSQL target."
@@ -486,8 +489,7 @@ async def main() -> int:
                 "verified": True,
             }
 
-        report_path = Path(args.report).expanduser()
-        _write_report(report_path, payload)
+        report_path = await asyncio.to_thread(_persist_report, args.report, payload)
         print(f"Migration mode: {payload['mode']}")
         print(f"Source snapshot SHA-256: {backup_sha}")
         for table, values in payload["tables"].items():

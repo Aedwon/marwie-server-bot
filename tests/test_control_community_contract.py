@@ -125,11 +125,13 @@ async def test_quiz_service_supports_list_edit_disable_and_reenable() -> None:
     assert updated.prompt == "What does len() return?"
 
     disabled = await service.set_question_active(1, 7, False)
-    assert disabled is not None and disabled.active is False
+    assert disabled is not None
+    assert disabled.active is False
     assert await service.list_questions(1, active_only=True) == []
 
     enabled = await service.set_question_active(1, 7, True)
-    assert enabled is not None and enabled.active is True
+    assert enabled is not None
+    assert enabled.active is True
 
 
 def quiz_snapshot() -> dict[str, object]:

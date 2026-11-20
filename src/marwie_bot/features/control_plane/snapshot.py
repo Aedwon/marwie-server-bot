@@ -6,6 +6,7 @@ import json
 from typing import Any
 
 import discord
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from marwie_bot.config.resources import FeatureName, ResourceKey, ResourceType
 from marwie_bot.config.settings import Settings
@@ -15,6 +16,7 @@ from marwie_bot.features.configuration.provisioning import (
     AutoSetupService,
     DiscoveryAction,
 )
+from marwie_bot.features.configuration.schemas import ReputationThresholds
 from marwie_bot.features.configuration.service import (
     FeatureConfigRecord,
     FeatureConfigService,
@@ -25,8 +27,6 @@ from marwie_bot.features.control_plane.mappings import serialize_mapping_review
 from marwie_bot.features.control_plane.repository import SQLAlchemyControlRepository
 from marwie_bot.features.quizzes.service import QuizQuestionRecord, QuizService
 from marwie_bot.features.tickets.service import TicketService
-
-_DEFAULT_THRESHOLDS = {"builder": 50, "contributor": 150, "mentor": 500}
 
 
 class _SnapshotResourceRepository:
@@ -42,7 +42,9 @@ class _SnapshotResourceRepository:
             return None
         return record
 
-    async def list_for_guild(self, guild_id: int) -> list[GuildResourceRecord]:
+    async def list_for_guild(
+        self, guild_id: int, *, session: AsyncSession | None = None
+    ) -> list[GuildResourceRecord]:
         return [record for record in self._records if record.guild_id == guild_id]
 
     async def set(
@@ -52,17 +54,38 @@ class _SnapshotResourceRepository:
         resource_type: ResourceType,
         discord_id: int,
         updated_by: int,
+        *,
+        session: AsyncSession | None = None,
     ) -> GuildResourceRecord:
         del guild_id, key, resource_type, discord_id, updated_by
         raise RuntimeError("Snapshot resource repository is read-only")
 
-    async def clear(self, guild_id: int, key: ResourceKey) -> bool:
+    async def clear(
+        self, guild_id: int, key: ResourceKey, *, session: AsyncSession | None = None
+    ) -> bool:
         del guild_id, key
         raise RuntimeError("Snapshot resource repository is read-only")
 
 
 def _id(value: int | None) -> str | None:
     return str(value) if value is not None else None
+
+
+def _serialize_feature_config(value: Any, *, id_field: bool = False) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _serialize_feature_config(
+                item,
+                id_field=key.endswith(("_id", "_channel_ids", "_role_ids", "_user_ids"))
+                or key in {"channel_ids", "role_ids", "user_ids"},
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_serialize_feature_config(item, id_field=id_field) for item in value]
+    if id_field and isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    return value
 
 
 def _channel_kind(channel: discord.abc.GuildChannel) -> str:
@@ -181,27 +204,44 @@ class GuildSnapshotBuilder:
             await asyncio.gather(*(self.features.get(guild_id, feature) for feature in FeatureName))
         )
 
-    async def _load_quiz_questions(self, guild_id: int) -> list[QuizQuestionRecord]:
+    async def _load_quiz_questions(
+        self, guild_id: int, *, session: AsyncSession | None = None
+    ) -> list[QuizQuestionRecord]:
         if self.quizzes is None:
             return []
+        if session is not None:
+            return await self.quizzes.list_questions(guild_id, active_only=False, session=session)
         return await self.quizzes.list_questions(guild_id, active_only=False)
 
-    async def build(self, guild: discord.Guild) -> dict[str, Any]:
-        (
-            resource_records,
-            loaded_features,
-            ticket_types,
-            sources,
-            panel,
-            quiz_questions,
-        ) = await asyncio.gather(
-            self.resources.list_for_guild(guild.id),
-            self._load_features(guild.id),
-            self.tickets.list_types(guild.id, enabled_only=False),
-            self.ai_sources.list_sources(guild.id),
-            self.control.get_notification_panel(guild.id),
-            self._load_quiz_questions(guild.id),
-        )
+    async def build(
+        self, guild: discord.Guild, *, session: AsyncSession | None = None
+    ) -> dict[str, Any]:
+        if session is not None:
+            # AsyncSession supports one operation at a time.
+            resource_records = await self.resources.list_for_guild(guild.id, session=session)
+            loaded_features = await self.features.list_for_guild(guild.id, session=session)
+            ticket_types = await self.tickets.list_types(
+                guild.id, enabled_only=False, session=session
+            )
+            sources = await self.ai_sources.list_sources(guild.id, session=session)
+            panel = await self.control.get_notification_panel(guild.id, session=session)
+            quiz_questions = await self._load_quiz_questions(guild.id, session=session)
+        else:
+            (
+                resource_records,
+                loaded_features,
+                ticket_types,
+                sources,
+                panel,
+                quiz_questions,
+            ) = await asyncio.gather(
+                self.resources.list_for_guild(guild.id),
+                self._load_features(guild.id),
+                self.tickets.list_types(guild.id, enabled_only=False),
+                self.ai_sources.list_sources(guild.id),
+                self.control.get_notification_panel(guild.id),
+                self._load_quiz_questions(guild.id),
+            )
 
         resource_by_key = {record.key: record for record in resource_records}
         resources = []
@@ -233,7 +273,7 @@ class GuildSnapshotBuilder:
                 {
                     "name": feature_record.feature.value,
                     "enabled": feature_record.enabled,
-                    "config": dict(feature_record.config),
+                    "config": _serialize_feature_config(feature_record.config),
                 }
             )
 
@@ -244,11 +284,7 @@ class GuildSnapshotBuilder:
         mappings_review = serialize_mapping_review(setup_plan)
 
         reputation_config = feature_records[FeatureName.REPUTATION]
-        thresholds_raw = reputation_config.get("thresholds", {})
-        thresholds = {
-            name: int(thresholds_raw.get(name, default))
-            for name, default in _DEFAULT_THRESHOLDS.items()
-        }
+        thresholds = ReputationThresholds.from_config(reputation_config).to_dict()
         quiz_config = feature_records[FeatureName.QUIZZES]
         message_log_config = feature_records[FeatureName.MESSAGE_LOGS]
 

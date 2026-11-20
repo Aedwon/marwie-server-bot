@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from marwie_bot.db.base import Base
 from marwie_bot.db.session import Database
@@ -57,7 +58,8 @@ async def test_quiz_repository_lists_updates_and_toggles_questions_per_guild() -
             0,
             "It returns an integer count.",
         )
-        assert updated is not None and updated.prompt == "What does len() return?"
+        assert updated is not None
+        assert updated.prompt == "What does len() return?"
         assert (
             await repository.update_question(
                 2,
@@ -72,12 +74,14 @@ async def test_quiz_repository_lists_updates_and_toggles_questions_per_guild() -
         )
 
         disabled = await repository.set_question_active(1, first.id, False)
-        assert disabled is not None and disabled.active is False
+        assert disabled is not None
+        assert disabled.active is False
         assert await repository.list_questions(1, active_only=True) == []
         assert [item.id for item in await repository.list_questions(1)] == [first.id]
 
         enabled = await repository.set_question_active(1, first.id, True)
-        assert enabled is not None and enabled.active is True
+        assert enabled is not None
+        assert enabled.active is True
     finally:
         await database.close()
 
@@ -104,8 +108,11 @@ class _FakeQuizService:
         options: tuple[str, str, str, str],
         correct_index: int,
         explanation: str | None,
+        *,
+        session: AsyncSession | None = None,
     ) -> QuizQuestionRecord | None:
-        assert guild_id == 1 and question_id == 7
+        assert guild_id == 1
+        assert question_id == 7
         self.question = QuizQuestionRecord(
             7,
             1,
@@ -119,9 +126,10 @@ class _FakeQuizService:
         return self.question
 
     async def set_question_active(
-        self, guild_id: int, question_id: int, active: bool
+        self, guild_id: int, question_id: int, active: bool, *, session: AsyncSession | None = None
     ) -> QuizQuestionRecord | None:
-        assert guild_id == 1 and question_id == 7
+        assert guild_id == 1
+        assert question_id == 7
         self.question = QuizQuestionRecord(
             self.question.id,
             self.question.guild_id,

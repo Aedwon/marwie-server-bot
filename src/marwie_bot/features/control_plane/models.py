@@ -3,10 +3,21 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import JSON, BigInteger, DateTime, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    DateTime,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from marwie_bot.db.base import Base
+from marwie_bot.db.types import UTCSecondDateTime
 
 
 class ControlSession(Base):
@@ -24,9 +35,7 @@ class ControlSession(Base):
     last_seen_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
-    expires_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, index=True
-    )
+    expires_at: Mapped[datetime] = mapped_column(UTCSecondDateTime(), nullable=False, index=True)
 
 
 class ControlAction(Base):
@@ -38,6 +47,7 @@ class ControlAction(Base):
             "idempotency_key",
             name="uq_control_actions_actor_idempotency",
         ),
+        Index("ix_control_actions_status_created_id", "status", "created_at", "id"),
     )
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
@@ -65,7 +75,7 @@ class ControlGuildSnapshot(Base):
     snapshot_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
     worker_version: Mapped[str | None] = mapped_column(String(100), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+        UTCSecondDateTime(), server_default=func.now(), onupdate=func.now(), nullable=False
     )
 
 

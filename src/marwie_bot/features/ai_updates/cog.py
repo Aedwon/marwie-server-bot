@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 from collections import defaultdict
 from urllib.parse import urlparse
+from xml.etree.ElementTree import ParseError
 
 import aiohttp
 import discord
@@ -10,7 +13,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from marwie_bot.config.resources import FeatureName, ResourceKey
-from marwie_bot.db.session import Database
+from marwie_bot.db.types import utc_now
 from marwie_bot.features.ai_updates.manual_polling import (
     ManualFeedCandidate,
     ManualFeedPollingService,
@@ -20,13 +23,13 @@ from marwie_bot.features.ai_updates.manual_polling import (
 )
 from marwie_bot.features.ai_updates.repository import AISourceRecord, SQLAlchemyAIUpdatesRepository
 from marwie_bot.features.ai_updates.service import FeedItem, parse_feed
-from marwie_bot.features.configuration.repository import (
-    SQLAlchemyFeatureConfigRepository,
-    SQLAlchemyResourceRepository,
-)
 from marwie_bot.features.configuration.service import FeatureConfigService, ResourceService
+from marwie_bot.runtime import require_runtime
+from marwie_bot.shared.errors import is_ambiguous_discord_http_error
 
 logger = logging.getLogger(__name__)
+
+_FEED_ERRORS = (aiohttp.ClientError, TimeoutError, OSError, ValueError, RuntimeError, ParseError)
 
 
 def _preview_embed(preview: ManualFeedPreview) -> discord.Embed:
@@ -137,14 +140,12 @@ class ManualFeedPollView(discord.ui.View):
             return
         self.completed = True
         self.stop()
-        try:
+        with contextlib.suppress(ManualFeedPreviewInvalid):
             await self.service.cancel(
                 self.preview.token,
                 guild_id=self.preview.guild_id,
                 actor_id=interaction.user.id,
             )
-        except ManualFeedPreviewInvalid:
-            pass
         await interaction.response.edit_message(
             content="Cancelled the AI feed poll preview. Nothing was posted.",
             embed=None,
@@ -155,14 +156,12 @@ class ManualFeedPollView(discord.ui.View):
         if self.completed:
             return
         self.completed = True
-        try:
+        with contextlib.suppress(ManualFeedPreviewInvalid):
             await self.service.cancel(
                 self.preview.token,
                 guild_id=self.preview.guild_id,
                 actor_id=self.preview.actor_id,
             )
-        except ManualFeedPreviewInvalid:
-            pass
         if self.message is not None:
             try:
                 await self.message.edit(
@@ -194,6 +193,7 @@ class AIUpdatesCog(commands.Cog):
         self.resources = resources
         self.features = features
         self.http: aiohttp.ClientSession | None = None
+        self._publish_lock = asyncio.Lock()
         self.manual_polling = ManualFeedPollingService(
             repository=repository,
             fetch_items=self._fetch_feed_items,
@@ -347,43 +347,67 @@ class AIUpdatesCog(commands.Cog):
         return destination.id if destination is not None else None
 
     async def _fetch_feed_items(self, source: AISourceRecord) -> list[FeedItem]:
-        if self.http is None:
-            return []
         try:
-            async with self.http.get(source.url, allow_redirects=True) as response:
-                response.raise_for_status()
-                xml_text = await response.text()
-            return parse_feed(xml_text)
-        except (aiohttp.ClientError, TimeoutError, ValueError) as error:
+            return await self._fetch_feed_items_strict(source)
+        except _FEED_ERRORS as error:
             logger.warning("AI feed failed source=%s url=%s error=%s", source.id, source.url, error)
             return []
+
+    async def _fetch_feed_items_strict(self, source: AISourceRecord) -> list[FeedItem]:
+        if self.http is None:
+            raise RuntimeError("AI feed HTTP session is unavailable")
+        async with self.http.get(source.url, allow_redirects=True) as response:
+            response.raise_for_status()
+            xml_text = await response.text()
+        return parse_feed(xml_text)
 
     async def _publish_candidates(
         self,
         source: AISourceRecord,
         destination: discord.TextChannel,
         candidates: list[FeedItem] | tuple[FeedItem, ...],
+        *,
+        include_retryable: bool = False,
     ) -> int:
-        posted = 0
-        for item in candidates:
-            stored = await self.repository.store_item(source, item)
-            if stored is None:
-                continue
-            embed = discord.Embed(
-                title=stored.title,
-                url=stored.url,
-                description=f"**{source.name}** · `{source.category}`",
-                color=discord.Color.blurple(),
-                timestamp=stored.published_at,
+        # Scheduled and manual polling share delivery state within this cog.
+        async with self._publish_lock:
+            retryable = (
+                await self.repository.list_retryable_items(source.id) if include_retryable else []
             )
-            try:
-                message = await destination.send(embed=embed)
-            except discord.HTTPException as error:
-                logger.warning("Could not post AI update item %s: %s", stored.id, error)
-                continue
-            await self.repository.mark_posted(stored.id, message.id)
-            posted += 1
-        return posted
+            queued = {stored.id: stored for stored in retryable}
+            for item in candidates:
+                stored = await self.repository.store_item(source, item)
+                if stored is not None:
+                    queued.setdefault(stored.id, stored)
+
+            posted = 0
+            for stored in queued.values():
+                embed = discord.Embed(
+                    title=stored.title,
+                    url=stored.url,
+                    description=f"**{source.name}** · `{source.category}`",
+                    color=discord.Color.blurple(),
+                    timestamp=stored.published_at,
+                )
+                if not await self.repository.claim_for_delivery(stored.id):
+                    continue
+                try:
+                    message = await destination.send(embed=embed, nonce=f"ai-item-{stored.id}")
+                except (discord.HTTPException, TimeoutError, aiohttp.ClientError, OSError) as error:
+                    if isinstance(
+                        error, discord.HTTPException
+                    ) and not is_ambiguous_discord_http_error(error):
+                        logger.warning("Could not post AI update item %s: %s", stored.id, error)
+                        await self.repository.mark_delivery_failed(stored.id, str(error))
+                    else:
+                        logger.warning(
+                            "AI update delivery uncertain for item %s: %s", stored.id, error
+                        )
+                        await self.repository.mark_delivery_interrupted(stored.id, str(error))
+                else:
+                    await self.repository.mark_posted(stored.id, message.id)
+                    posted += 1
+            return posted
 
     async def _poll_source(self, source: AISourceRecord) -> int:
         guild = self.bot.get_guild(source.guild_id)
@@ -392,8 +416,21 @@ class AIUpdatesCog(commands.Cog):
         destination = await self._resolve_destination(guild.id)
         if destination is None:
             return 0
-        candidates = await self._fetch_feed_items(source)
-        posted = await self._publish_candidates(source, destination, candidates[-10:])
+        try:
+            candidates = await self._fetch_feed_items_strict(source)
+        except Exception as error:
+            logger.warning(
+                "AI feed fetch failed source_id=%s guild_id=%s error=%s",
+                source.id,
+                source.guild_id,
+                error,
+                exc_info=not isinstance(error, _FEED_ERRORS),
+            )
+            await self.repository.record_fetch_error(source.id, str(error), now=utc_now())
+            return 0
+        posted = await self._publish_candidates(
+            source, destination, candidates[-10:], include_retryable=True
+        )
         await self.repository.mark_checked(source.id)
         return posted
 
@@ -440,7 +477,12 @@ class AIUpdatesCog(commands.Cog):
     @tasks.loop(minutes=30)
     async def poll_loop(self) -> None:
         for source in await self.repository.list_sources(enabled_only=True):
-            await self._poll_source(source)
+            try:
+                await self._poll_source(source)
+            except Exception:
+                logger.exception(
+                    "AI feed poll failed source_id=%s guild_id=%s", source.id, source.guild_id
+                )
 
     @poll_loop.before_loop
     async def before_poll_loop(self) -> None:
@@ -448,10 +490,5 @@ class AIUpdatesCog(commands.Cog):
 
 
 async def setup(bot: commands.Bot) -> None:
-    database = getattr(bot, "database", None)
-    if not isinstance(database, Database):
-        raise RuntimeError("Database is not initialized before loading AIUpdatesCog")
-    repository = SQLAlchemyAIUpdatesRepository(database)
-    resources = ResourceService(SQLAlchemyResourceRepository(database))
-    features = FeatureConfigService(SQLAlchemyFeatureConfigRepository(database))
-    await bot.add_cog(AIUpdatesCog(bot, repository, resources, features))
+    runtime = require_runtime(bot, "AIUpdatesCog")
+    await bot.add_cog(AIUpdatesCog(bot, runtime.ai_sources, runtime.resources, runtime.features))

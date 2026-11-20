@@ -8,13 +8,9 @@ import discord
 from discord.ext import commands
 
 from marwie_bot.config.resources import FeatureName, ResourceKey
-from marwie_bot.db.session import Database
-from marwie_bot.features.configuration.repository import (
-    SQLAlchemyFeatureConfigRepository,
-    SQLAlchemyResourceRepository,
-)
 from marwie_bot.features.configuration.service import FeatureConfigService, ResourceService
 from marwie_bot.features.voice.repository import SQLAlchemyVoiceRepository
+from marwie_bot.runtime import require_runtime
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +46,8 @@ class VoiceCog(commands.Cog):
         before: discord.VoiceState,
         after: discord.VoiceState,
     ) -> None:
+        if before.channel == after.channel:
+            return
         guild = member.guild
         if after.channel is not None and await self.features.is_enabled(
             guild.id, FeatureName.VOICE
@@ -132,10 +130,6 @@ class VoiceCog(commands.Cog):
 
 
 async def setup(bot: commands.Bot) -> None:
-    database = getattr(bot, "database", None)
-    if not isinstance(database, Database):
-        raise RuntimeError("Database is not initialized before loading VoiceCog")
-    repository = SQLAlchemyVoiceRepository(database)
-    resources = ResourceService(SQLAlchemyResourceRepository(database))
-    features = FeatureConfigService(SQLAlchemyFeatureConfigRepository(database))
-    await bot.add_cog(VoiceCog(bot, repository, resources, features))
+    runtime = require_runtime(bot, "VoiceCog")
+    repository = SQLAlchemyVoiceRepository(runtime.database)
+    await bot.add_cog(VoiceCog(bot, repository, runtime.resources, runtime.features))

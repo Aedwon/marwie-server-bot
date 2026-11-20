@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import secrets
 from dataclasses import replace
 from typing import Any, cast
 
 import discord
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from marwie_bot.config.resources import ResourceKey
 from marwie_bot.features.control_plane.domain import ControlActionRecord, ControlActionType
@@ -67,6 +69,7 @@ class PageSaveExecutor:
         self.bot = bot
         self.executor = executor
         self.snapshots = snapshots
+        self._guild_locks: dict[int, asyncio.Lock] = {}
 
     @staticmethod
     def _normalize_action_type(value: str) -> str:
@@ -143,6 +146,10 @@ class PageSaveExecutor:
         action: ControlActionRecord,
         index: int,
         change: dict[str, Any],
+        *,
+        guild: discord.Guild,
+        actor: discord.Member,
+        session: AsyncSession | None = None,
     ) -> dict[str, Any]:
         nested = replace(
             action,
@@ -154,15 +161,16 @@ class PageSaveExecutor:
                 nested.action_type is ControlActionType.SAVE_NOTIFICATION_PANEL
                 and nested.payload.get("channel_id") is None
             ):
-                guild = self.bot.get_guild(action.guild_id)
-                if guild is None:
-                    raise ActionRejected("Rob-bot is no longer connected to that server.")
                 actor = await self.executor._actor(guild, action.actor_id)
                 self.executor._require_actor_permission(actor, nested.action_type)
                 return await self.executor._save_notification_panel(
                     guild,
                     actor,
                     nested.payload,
+                )
+            if session is not None:
+                return await self.executor.execute(
+                    nested, guild=guild, actor=actor, session=session
                 )
             return await self.executor.execute(nested)
         except (ActionRejected, ValueError) as error:
@@ -193,6 +201,13 @@ class PageSaveExecutor:
         guild = self.bot.get_guild(action.guild_id)
         if guild is None:
             raise ActionRejected("Rob-bot is no longer connected to that server.")
+        lock = self._guild_locks.setdefault(action.guild_id, asyncio.Lock())
+        async with lock:
+            return await self._execute_locked(action, guild)
+
+    async def _execute_locked(
+        self, action: ControlActionRecord, guild: discord.Guild
+    ) -> dict[str, Any]:
         actor = await self.executor._actor(guild, action.actor_id)
         payload = normalize_page_save_payload(
             action.payload,
@@ -206,9 +221,9 @@ class PageSaveExecutor:
                 actor, ControlActionType(str(change["action_type"]))
             )
 
-        before = await self.snapshots.build(guild)
-        current_revision = page_revision(before, str(payload["page_key"]))
-        if current_revision != payload["base_revision"]:
+        page_key = str(payload["page_key"])
+
+        def conflict(current_revision: str) -> dict[str, Any]:
             return {
                 "outcome": "conflict",
                 "page_key": payload["page_key"],
@@ -218,6 +233,11 @@ class PageSaveExecutor:
                 "applied_indices": [],
                 "failed_indices": [],
             }
+
+        before = await self.snapshots.build(guild)
+        current_revision = page_revision(before, page_key)
+        if current_revision != payload["base_revision"]:
+            return conflict(current_revision)
 
         # All known validation and Discord prerequisites are checked before the first mutation.
         await self._preflight(guild, actor, changes)
@@ -238,12 +258,21 @@ class PageSaveExecutor:
 
         if database_indices:
             try:
-                async with self.executor.control.database.transaction():
+                async with self.executor.control.database.unit_of_work(immediate=True) as session:
+                    current_revision = page_revision(
+                        await self.snapshots.build(guild, session=session), page_key
+                    )
+                    if current_revision != payload["base_revision"]:
+                        return conflict(current_revision)
+
                     for index in database_indices:
                         result = await self._execute_change(
                             action,
                             index,
                             changes[index],
+                            guild=guild,
+                            actor=actor,
+                            session=session,
                         )
                         items_by_index[index] = {
                             "index": index,
@@ -365,6 +394,8 @@ class PageSaveExecutor:
                     action,
                     index,
                     change,
+                    guild=guild,
+                    actor=actor,
                 )
             except _PageSaveMutationFailed as failure:
                 external_failed = True

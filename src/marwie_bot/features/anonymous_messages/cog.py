@@ -10,7 +10,6 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from marwie_bot.config.resources import FeatureName, ResourceKey
-from marwie_bot.db.session import Database
 from marwie_bot.features.anonymous_messages.render import build_panel_embed
 from marwie_bot.features.anonymous_messages.repository import SQLAlchemyAnonymousMessageRepository
 from marwie_bot.features.anonymous_messages.service import AnonymousMessageService
@@ -20,11 +19,8 @@ from marwie_bot.features.anonymous_messages.views import (
     resolve_destinations,
     send_ephemeral,
 )
-from marwie_bot.features.configuration.repository import (
-    SQLAlchemyFeatureConfigRepository,
-    SQLAlchemyResourceRepository,
-)
 from marwie_bot.features.configuration.service import FeatureConfigService, ResourceService
+from marwie_bot.runtime import require_runtime
 
 logger = logging.getLogger(__name__)
 
@@ -338,7 +334,7 @@ class AnonymousMessagesCog(commands.Cog, name="AnonMessages"):
         if result.total == 0:
             await send_ephemeral(
                 interaction,
-                f"ℹ️ No anonymous messages found in {channel.mention}. Nothing to sync.",
+                f"\u2139\ufe0f No anonymous messages found in {channel.mention}. Nothing to sync.",
             )
             return
         await send_ephemeral(
@@ -351,11 +347,7 @@ class AnonymousMessagesCog(commands.Cog, name="AnonMessages"):
 
 
 async def setup(bot: commands.Bot) -> None:
-    database = getattr(bot, "database", None)
-    if not isinstance(database, Database):
-        raise RuntimeError("Database is not initialized before loading AnonymousMessagesCog")
-    repository = SQLAlchemyAnonymousMessageRepository(database)
+    runtime = require_runtime(bot, "AnonymousMessagesCog")
+    repository = SQLAlchemyAnonymousMessageRepository(runtime.database)
     service = AnonymousMessageService(repository)
-    resources = ResourceService(SQLAlchemyResourceRepository(database))
-    features = FeatureConfigService(SQLAlchemyFeatureConfigRepository(database))
-    await bot.add_cog(AnonymousMessagesCog(bot, service, resources, features))
+    await bot.add_cog(AnonymousMessagesCog(bot, service, runtime.resources, runtime.features))

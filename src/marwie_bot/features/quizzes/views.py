@@ -1,23 +1,22 @@
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+
 import discord
-from discord.ext import commands
+
+QuizAnswerCallback = Callable[[discord.Interaction, int], Awaitable[None]]
 
 
 class QuizAnswerView(discord.ui.View):
-    def __init__(self) -> None:
+    def __init__(self, *, on_answer: QuizAnswerCallback | None = None) -> None:
         super().__init__(timeout=None)
+        self._on_answer = on_answer
 
     async def _answer(self, interaction: discord.Interaction, index: int) -> None:
-        cog = (
-            interaction.client.get_cog("QuizzesCog")
-            if isinstance(interaction.client, commands.Bot)
-            else None
-        )
-        if cog is None or not hasattr(cog, "answer_quiz"):
+        if self._on_answer is None:
             await interaction.response.send_message("Quiz service is unavailable.", ephemeral=True)
             return
-        await cog.answer_quiz(interaction, index)
+        await self._on_answer(interaction, index)
 
     @discord.ui.button(
         label="A",

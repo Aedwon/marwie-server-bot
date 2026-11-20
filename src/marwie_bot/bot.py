@@ -9,7 +9,14 @@ from discord.ext import commands
 from marwie_bot.config.settings import Settings
 from marwie_bot.db.migrations import upgrade_database
 from marwie_bot.db.session import Database
+from marwie_bot.runtime import BotRuntime
 from marwie_bot.shared.confirmations import install_command_confirmations
+from marwie_bot.shared.errors import (
+    UserFacingCommandError,
+    build_failure_message,
+    describe_check_failure,
+    new_error_reference,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -58,34 +65,45 @@ class MarwieCommandTree(app_commands.CommandTree):
         interaction: discord.Interaction,
         error: app_commands.AppCommandError,
     ) -> None:
-        if isinstance(error, app_commands.MissingPermissions):
-            await send_ephemeral_error(
-                interaction, "You do not have permission to use this command."
-            )
+        original: Exception = (
+            error.original if isinstance(error, app_commands.CommandInvokeError) else error
+        )
+        if isinstance(original, app_commands.CheckFailure):
+            await send_ephemeral_error(interaction, describe_check_failure(original))
             return
-        if isinstance(error, app_commands.BotMissingPermissions):
-            missing = ", ".join(error.missing_permissions)
-            await send_ephemeral_error(interaction, f"I am missing permissions: `{missing}`.")
-            return
-        original = error.original if isinstance(error, app_commands.CommandInvokeError) else error
+
         command_name = (
             interaction.command.qualified_name if interaction.command is not None else "unknown"
         )
-        logger.error(
-            "Application command failed command=%s guild_id=%s user_id=%s",
-            command_name,
-            interaction.guild_id,
-            interaction.user.id,
-            exc_info=(type(original), original, original.__traceback__),
-        )
+        error_reference = new_error_reference()
+        if isinstance(original, UserFacingCommandError):
+            logger.warning(
+                "Application command rejected command=%s guild_id=%s user_id=%s "
+                "error_reference=%s error_type=%s",
+                command_name,
+                interaction.guild_id,
+                interaction.user.id,
+                error_reference,
+                type(original).__name__,
+            )
+        else:
+            logger.error(
+                "Application command failed command=%s guild_id=%s user_id=%s error_reference=%s",
+                command_name,
+                interaction.guild_id,
+                interaction.user.id,
+                error_reference,
+                exc_info=(type(original), original, original.__traceback__),
+            )
         await send_ephemeral_error(
             interaction,
-            "The command failed. The error has been logged for the bot operator.",
+            build_failure_message(original, error_reference),
         )
 
 
 class MarwieBot(commands.Bot):
     database: Database | None
+    runtime: BotRuntime | None
 
     def __init__(self, settings: Settings) -> None:
         intents = discord.Intents.default()
@@ -107,6 +125,7 @@ class MarwieBot(commands.Bot):
         )
         self.settings = settings
         self.database = None
+        self.runtime = None
 
     async def _sync_application_commands(self) -> None:
         try:
@@ -136,6 +155,7 @@ class MarwieBot(commands.Bot):
             self.settings.database_url,
             read_only=self.settings.cutover_read_only,
         )
+        self.runtime = BotRuntime.create(self.database, self.settings)
         if self.settings.cutover_read_only:
             logger.warning(
                 "CUTOVER_READ_ONLY is enabled: slash commands and background tasks are disabled, "
@@ -159,7 +179,27 @@ class MarwieBot(commands.Bot):
         logger.info("Bot ready as %s", self.user)
 
     async def close(self) -> None:
-        if self.database is not None:
-            await self.database.close()
-            self.database = None
-        await super().close()
+        candidate_guild_ids = [guild.id for guild in self.guilds]
+        runtime = self.runtime
+        settings = self.settings
+        try:
+            await super().close()
+        finally:
+            if runtime is not None and not settings.cutover_read_only:
+                active_guild_ids: list[int] = []
+                for guild_id in candidate_guild_ids:
+                    try:
+                        snapshot = await runtime.telemetry_filter.get_or_load(guild_id)
+                    except Exception:
+                        logger.exception(
+                            "Could not resolve passive telemetry eligibility during shutdown guild_id=%s",
+                            guild_id,
+                        )
+                        continue
+                    if snapshot.passive_active:
+                        active_guild_ids.append(guild_id)
+                await runtime.telemetry_collector.shutdown_flush(active_guild_ids)
+            if self.database is not None:
+                await self.database.close()
+                self.database = None
+            self.runtime = None

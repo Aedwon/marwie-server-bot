@@ -1,4 +1,8 @@
 import asyncio
+from collections.abc import Mapping
+from typing import Any
+
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from marwie_bot.config.resources import RESOURCE_TYPES, FeatureName, ResourceKey, ResourceType
 from marwie_bot.features.configuration.service import (
@@ -16,7 +20,9 @@ class FakeResourceRepository:
     async def get(self, guild_id: int, key: ResourceKey) -> GuildResourceRecord | None:
         return self.records.get((guild_id, key))
 
-    async def list_for_guild(self, guild_id: int) -> list[GuildResourceRecord]:
+    async def list_for_guild(
+        self, guild_id: int, *, session: AsyncSession | None = None
+    ) -> list[GuildResourceRecord]:
         return [record for record in self.records.values() if record.guild_id == guild_id]
 
     async def set(
@@ -26,6 +32,8 @@ class FakeResourceRepository:
         resource_type: ResourceType,
         discord_id: int,
         updated_by: int,
+        *,
+        session: AsyncSession | None = None,
     ) -> GuildResourceRecord:
         record = GuildResourceRecord(
             guild_id=guild_id,
@@ -37,7 +45,9 @@ class FakeResourceRepository:
         self.records[(guild_id, key)] = record
         return record
 
-    async def clear(self, guild_id: int, key: ResourceKey) -> bool:
+    async def clear(
+        self, guild_id: int, key: ResourceKey, *, session: AsyncSession | None = None
+    ) -> bool:
         return self.records.pop((guild_id, key), None) is not None
 
 
@@ -48,11 +58,24 @@ class FakeFeatureRepository:
         self.list_calls = 0
         self.set_enabled_calls = 0
 
-    async def get(self, guild_id: int, feature: FeatureName) -> FeatureConfigRecord | None:
+    async def get(
+        self,
+        guild_id: int,
+        feature: FeatureName,
+        *,
+        session: AsyncSession | None = None,
+    ) -> FeatureConfigRecord | None:
+        del session
         self.get_calls += 1
         return self.records.get((guild_id, feature))
 
-    async def list_for_guild(self, guild_id: int) -> list[FeatureConfigRecord]:
+    async def list_for_guild(
+        self,
+        guild_id: int,
+        *,
+        session: AsyncSession | None = None,
+    ) -> list[FeatureConfigRecord]:
+        del session
         self.list_calls += 1
         await asyncio.sleep(0)
         return [record for record in self.records.values() if record.guild_id == guild_id]
@@ -62,7 +85,10 @@ class FakeFeatureRepository:
         guild_id: int,
         feature: FeatureName,
         enabled: bool,
+        *,
+        session: AsyncSession | None = None,
     ) -> FeatureConfigRecord:
+        del session
         self.set_enabled_calls += 1
         current = self.records.get((guild_id, feature))
         record = FeatureConfigRecord(
@@ -79,9 +105,29 @@ class FakeFeatureRepository:
         guild_id: int,
         feature: FeatureName,
         enabled: bool,
-        config: dict[str, object],
+        config: dict[str, Any],
+        *,
+        session: AsyncSession | None = None,
     ) -> FeatureConfigRecord:
+        del session
         record = FeatureConfigRecord(guild_id, feature, enabled, dict(config))
+        self.records[(guild_id, feature)] = record
+        return record
+
+    async def patch_config(
+        self,
+        guild_id: int,
+        feature: FeatureName,
+        values: Mapping[str, Any],
+        *,
+        session: AsyncSession | None = None,
+    ) -> FeatureConfigRecord:
+        del session
+        current = self.records.get((guild_id, feature))
+        merged = dict(current.config) if current is not None else {}
+        merged.update(values)
+        enabled = current.enabled if current is not None else True
+        record = FeatureConfigRecord(guild_id, feature, enabled, merged)
         self.records[(guild_id, feature)] = record
         return record
 

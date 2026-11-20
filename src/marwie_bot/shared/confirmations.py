@@ -1,15 +1,21 @@
 from __future__ import annotations
 
+import inspect
 import logging
-import secrets
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from enum import Enum
 from typing import Any, ParamSpec, TypeVar
 
 import discord
 from discord import app_commands
 
-from marwie_bot.shared.errors import build_failure_message
+from marwie_bot.shared.errors import (
+    PermissionDeniedError,
+    UserFacingCommandError,
+    build_failure_message,
+    describe_check_failure,
+    new_error_reference,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +27,7 @@ _P = ParamSpec("_P")
 _R = TypeVar("_R")
 
 type CommandCallback = Callable[..., Awaitable[Any]]
+type CommandCheck = Callable[[discord.Interaction], Any]
 
 
 def confirmation_detail(text: str) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:
@@ -79,6 +86,35 @@ def build_confirmation_prompt(
     return "\n".join(parts)
 
 
+async def _send_ephemeral(interaction: discord.Interaction, message: str) -> None:
+    if interaction.response.is_done():
+        await interaction.followup.send(message, ephemeral=True)
+    else:
+        await interaction.response.send_message(message, ephemeral=True)
+
+
+def _collect_command_checks(
+    command: app_commands.Command[Any, ..., Any],
+) -> tuple[CommandCheck, ...]:
+    checks: list[CommandCheck] = []
+    parents: list[app_commands.Group] = []
+    parent = command.parent
+    while parent is not None:
+        if parent is not command.binding:
+            parents.append(parent)
+        parent = parent.parent
+    for group in reversed(parents):
+        group_check = getattr(group, "interaction_check", None)
+        if callable(group_check):
+            checks.append(group_check)
+    if command.binding is not None:
+        binding_check = getattr(command.binding, "interaction_check", None)
+        if callable(binding_check):
+            checks.append(binding_check)
+    checks.extend(command.checks)
+    return tuple(checks)
+
+
 class CommandConfirmationView(discord.ui.View):
     def __init__(
         self,
@@ -89,6 +125,7 @@ class CommandConfirmationView(discord.ui.View):
         callback_args: tuple[Any, ...],
         callback_kwargs: dict[str, Any],
         interaction_index: int,
+        command_checks: Sequence[CommandCheck] = (),
     ) -> None:
         super().__init__(timeout=60)
         self.invoker_id = invoker_id
@@ -97,8 +134,26 @@ class CommandConfirmationView(discord.ui.View):
         self.callback_args = callback_args
         self.callback_kwargs = callback_kwargs
         self.interaction_index = interaction_index
+        self.command_checks = tuple(command_checks)
         self.message: discord.InteractionMessage | None = None
         self.completed = False
+
+    def _disable_items(self) -> None:
+        for item in self.children:
+            if isinstance(item, discord.ui.Button | discord.ui.Select):
+                item.disabled = True
+
+    async def _run_command_checks(self, interaction: discord.Interaction) -> str | None:
+        for check in self.command_checks:
+            try:
+                result = check(interaction)
+                if inspect.isawaitable(result):
+                    result = await result
+            except (PermissionDeniedError, app_commands.CheckFailure) as error:
+                return describe_check_failure(error)
+            if not result:
+                return "You do not have permission to use this command."
+        return None
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id == self.invoker_id:
@@ -116,9 +171,7 @@ class CommandConfirmationView(discord.ui.View):
         _button: discord.ui.Button[CommandConfirmationView],
     ) -> None:
         if self.completed:
-            await interaction.response.send_message(
-                "This command has already been decided.", ephemeral=True
-            )
+            await _send_ephemeral(interaction, "This command has already been decided.")
             return
 
         self.completed = True
@@ -127,27 +180,42 @@ class CommandConfirmationView(discord.ui.View):
         completion_message = f"Approved `/{self.command_name}`."
 
         try:
+            denied_message = await self._run_command_checks(interaction)
+            if denied_message is not None:
+                completion_message = f"Blocked `/{self.command_name}`: permission check failed."
+                await _send_ephemeral(interaction, denied_message)
+                return
+
             await self.original_callback(*args, **self.callback_kwargs)
         except Exception as error:
-            error_reference = secrets.token_hex(4).upper()
-            logger.exception(
-                "Approved application command failed command=%s guild_id=%s user_id=%s "
-                "error_reference=%s",
-                self.command_name,
-                interaction.guild_id,
-                interaction.user.id,
-                error_reference,
-            )
+            error_reference = new_error_reference()
+            if isinstance(error, UserFacingCommandError):
+                logger.warning(
+                    "Approved application command rejected command=%s guild_id=%s user_id=%s "
+                    "error_reference=%s error_type=%s",
+                    self.command_name,
+                    interaction.guild_id,
+                    interaction.user.id,
+                    error_reference,
+                    type(error).__name__,
+                )
+            else:
+                logger.exception(
+                    "Approved application command failed command=%s guild_id=%s user_id=%s "
+                    "error_reference=%s",
+                    self.command_name,
+                    interaction.guild_id,
+                    interaction.user.id,
+                    error_reference,
+                )
             message = build_failure_message(error, error_reference)
             completion_message = (
                 f"Approved `/{self.command_name}`, but execution failed. "
                 f"Error reference: `{error_reference}`."
             )
-            if interaction.response.is_done():
-                await interaction.followup.send(message, ephemeral=True)
-            else:
-                await interaction.response.send_message(message, ephemeral=True)
+            await _send_ephemeral(interaction, message)
         finally:
+            self._disable_items()
             self.stop()
             if self.message is not None:
                 try:
@@ -169,12 +237,11 @@ class CommandConfirmationView(discord.ui.View):
         _button: discord.ui.Button[CommandConfirmationView],
     ) -> None:
         if self.completed:
-            await interaction.response.send_message(
-                "This command has already been decided.", ephemeral=True
-            )
+            await _send_ephemeral(interaction, "This command has already been decided.")
             return
 
         self.completed = True
+        self._disable_items()
         self.stop()
         await interaction.response.edit_message(
             content=f"Declined `/{self.command_name}`.",
@@ -184,6 +251,7 @@ class CommandConfirmationView(discord.ui.View):
     async def on_timeout(self) -> None:
         if self.completed or self.message is None:
             return
+        self._disable_items()
         try:
             await self.message.edit(
                 content=f"Confirmation expired for `/{self.command_name}`.",
@@ -210,6 +278,7 @@ def install_command_confirmations(tree: app_commands.CommandTree[Any]) -> int:
         command_name = command.qualified_name
         command_description = command.description
         custom_detail = getattr(original_callback, _CONFIRMATION_DETAIL_ATTR, None)
+        command_checks = _collect_command_checks(command)
 
         async def confirmed_callback(
             *args: Any,
@@ -218,6 +287,7 @@ def install_command_confirmations(tree: app_commands.CommandTree[Any]) -> int:
             __command_name: str = command_name,
             __command_description: str = command_description,
             __custom_detail: str | None = custom_detail,
+            __command_checks: tuple[CommandCheck, ...] = command_checks,
             **kwargs: Any,
         ) -> None:
             if len(args) <= __interaction_index or not isinstance(
@@ -233,6 +303,7 @@ def install_command_confirmations(tree: app_commands.CommandTree[Any]) -> int:
                 callback_args=args,
                 callback_kwargs=kwargs,
                 interaction_index=__interaction_index,
+                command_checks=__command_checks,
             )
             await slash_interaction.response.send_message(
                 build_confirmation_prompt(

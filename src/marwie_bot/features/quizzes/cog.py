@@ -3,18 +3,17 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import suppress
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
 
 from marwie_bot.config.resources import FeatureName, ResourceKey
+from marwie_bot.db.job_state import JobStateRepository
 from marwie_bot.db.session import Database
-from marwie_bot.features.configuration.repository import (
-    SQLAlchemyFeatureConfigRepository,
-    SQLAlchemyResourceRepository,
-)
+from marwie_bot.db.types import ensure_utc, utc_now
 from marwie_bot.features.configuration.service import (
     FeatureConfigRecord,
     FeatureConfigService,
@@ -23,12 +22,15 @@ from marwie_bot.features.configuration.service import (
 from marwie_bot.features.quizzes.repository import SQLAlchemyQuizRepository
 from marwie_bot.features.quizzes.service import QuizQuestionRecord, QuizService
 from marwie_bot.features.quizzes.views import QuizAnswerView
-from marwie_bot.features.reputation.repository import SQLAlchemyReputationRepository
 from marwie_bot.features.reputation.service import ReputationService
+from marwie_bot.runtime import require_runtime
+from marwie_bot.shared.errors import is_ambiguous_discord_http_error
 
 logger = logging.getLogger(__name__)
 
 _ERROR_RETRY_DELAY = timedelta(minutes=15)
+_CLOSE_RETRY_DELAY = timedelta(minutes=1)
+_AUTO_POST_JOB_KEY = "quizzes.auto_post"
 
 
 class QuizzesCog(commands.Cog):
@@ -46,6 +48,9 @@ class QuizzesCog(commands.Cog):
         reputation: ReputationService,
         resources: ResourceService,
         features: FeatureConfigService,
+        *,
+        job_state: JobStateRepository | None = None,
+        database: Database | None = None,
     ) -> None:
         self.bot = bot
         self.service = service
@@ -53,6 +58,8 @@ class QuizzesCog(commands.Cog):
         self.reputation = reputation
         self.resources = resources
         self.features = features
+        self.job_state = job_state
+        self.database = database or getattr(repository, "database", None)
         self._scheduler_wake = asyncio.Event()
         self._scheduler_task: asyncio.Task[None] | None = None
         self._auto_blocked_guilds: set[int] = set()
@@ -151,6 +158,15 @@ class QuizzesCog(commands.Cog):
             FeatureName.QUIZZES,
             {"interval_hours": int(interval_hours), "last_posted_at": None},
         )
+        job_state_repo = getattr(self, "job_state", None)
+        if job_state_repo is not None:
+            await job_state_repo.upsert(
+                interaction.guild_id,
+                _AUTO_POST_JOB_KEY,
+                last_success_at=None,
+                next_run_at=None,
+                status="reset",
+            )
         self.notify_scheduler(interaction.guild_id)
         await interaction.response.send_message(
             f"Automatic quizzes set to every {int(interval_hours)} hours.",
@@ -170,7 +186,7 @@ class QuizzesCog(commands.Cog):
             return None
         session, question = created
         embed = self._question_embed(question, session.closes_at)
-        message = await channel.send(embed=embed, view=QuizAnswerView())
+        message = await channel.send(embed=embed, view=QuizAnswerView(on_answer=self.answer_quiz))
         await self.repository.attach_message(session.id, message.id)
         return message
 
@@ -192,48 +208,93 @@ class QuizzesCog(commands.Cog):
         if interaction.guild_id is None or interaction.message is None:
             await interaction.response.send_message("This quiz is unavailable.", ephemeral=True)
             return
-        result = await self.service.record_answer(
+        database = getattr(self, "database", None) or getattr(self.repository, "database", None)
+        if database is None:
+            await interaction.response.send_message("Quiz service is unavailable.", ephemeral=True)
+            return
+        outcome = await self.service.submit_answer_with_reward(
             interaction.message.id,
             interaction.guild_id,
             interaction.user.id,
             answer_index,
+            reputation=self.reputation,
+            database=database,
         )
-        if result is None:
+        if outcome is None:
             await interaction.response.send_message(
                 "This quiz is closed or unavailable.", ephemeral=True
             )
             return
-        stored, correct = result
-        if not stored:
+        if not outcome.stored:
             await interaction.response.send_message(
                 "You already answered this quiz.", ephemeral=True
             )
             return
-        if correct:
-            await self.reputation.award(
-                interaction.guild_id,
-                interaction.user.id,
-                "quiz_correct",
-                2,
-                source_ref=f"quiz:{interaction.message.id}",
-            )
         await interaction.response.send_message("Answer recorded.", ephemeral=True)
 
-    async def _close_due_sessions(self, now: datetime) -> None:
+    async def _close_due_sessions(self, now: datetime) -> datetime | None:
         for session in await self.repository.due_sessions(now):
-            total, correct = await self.repository.close_session(session.id)
+            await self.repository.try_close_session(session.id, now=now)
+
+        retry_wake: datetime | None = None
+        for session in await self.repository.unannounced_closed_sessions():
             guild = self.bot.get_guild(session.guild_id)
             channel = guild.get_channel(session.channel_id) if guild else None
             question = await self.repository.get_question(session.question_id)
-            if isinstance(channel, discord.TextChannel) and question is not None:
-                explanation = f"\n{question.explanation}" if question.explanation else ""
+            total, correct = await self.repository.session_answer_counts(session.id)
+            if not await self.repository.claim_result_announcement(session.id):
+                continue
+            if guild is None or not isinstance(channel, discord.TextChannel) or question is None:
+                logger.warning(
+                    "Cannot announce closed quiz session_id=%s guild_id=%s channel_id=%s; marking interrupted",
+                    session.id,
+                    session.guild_id,
+                    session.channel_id,
+                )
+                await self.repository.mark_result_interrupted(session.id)
+                continue
+
+            explanation = f"\n{question.explanation}" if question.explanation else ""
+            try:
                 await channel.send(
                     f"Quiz closed. {correct}/{total} correct. "
-                    f"Answer: **{'ABCD'[question.correct_index]}**.{explanation}"
+                    f"Answer: **{'ABCD'[question.correct_index]}**.{explanation}",
+                    nonce=f"quiz-res-{session.id}",
                 )
+            except (discord.HTTPException, TimeoutError, OSError, aiohttp.ClientError) as error:
+                if isinstance(error, discord.HTTPException) and not is_ambiguous_discord_http_error(
+                    error
+                ):
+                    logger.warning(
+                        "Pre-delivery failure announcing closed quiz session_id=%s guild_id=%s status=%s: %s",
+                        session.id,
+                        session.guild_id,
+                        getattr(error, "status", None),
+                        error,
+                    )
+                    await self.repository.release_result_announcement(session.id)
+                    retry_wake = self._earlier(retry_wake, now + _CLOSE_RETRY_DELAY)
+                    continue
+                logger.warning(
+                    "Ambiguous transport failure announcing closed quiz session_id=%s guild_id=%s; marking interrupted: %s",
+                    session.id,
+                    session.guild_id,
+                    error,
+                )
+                await self.repository.mark_result_interrupted(session.id)
+            else:
+                await self.repository.mark_result_posted(session.id, posted_at=utc_now())
+
+        return retry_wake
 
     @staticmethod
-    def _auto_due_at(config: FeatureConfigRecord, now: datetime) -> datetime | None:
+    def _auto_due_at(
+        config: FeatureConfigRecord,
+        now: datetime,
+        *,
+        last_posted_at: datetime | None = None,
+        ignore_legacy_last_posted: bool = False,
+    ) -> datetime | None:
         if not config.enabled:
             return None
         interval_raw = config.config.get("interval_hours")
@@ -243,6 +304,10 @@ class QuizzesCog(commands.Cog):
             interval = max(1, int(interval_raw))
         except (TypeError, ValueError):
             return None
+        if last_posted_at is not None:
+            return ensure_utc(last_posted_at) + timedelta(hours=interval)
+        if ignore_legacy_last_posted:
+            return now
         last_raw = config.config.get("last_posted_at")
         if not last_raw:
             return now
@@ -250,16 +315,28 @@ class QuizzesCog(commands.Cog):
             last = datetime.fromisoformat(str(last_raw))
         except ValueError:
             return now
-        if last.tzinfo is None:
-            last = last.replace(tzinfo=UTC)
-        return last + timedelta(hours=interval)
+        return ensure_utc(last) + timedelta(hours=interval)
 
     async def _process_auto_guild(self, guild: discord.Guild, now: datetime) -> datetime | None:
         if guild.id in self._auto_blocked_guilds:
             return None
 
         config = await self.features.get(guild.id, FeatureName.QUIZZES)
-        due_at = self._auto_due_at(config, now)
+        job_state_repo = getattr(self, "job_state", None)
+        state = (
+            await job_state_repo.get(guild.id, _AUTO_POST_JOB_KEY)
+            if job_state_repo is not None
+            else None
+        )
+        last_posted_at = state.last_success_at if state is not None else None
+        ignore_legacy = state is not None and state.status == "reset"
+
+        due_at = self._auto_due_at(
+            config,
+            now,
+            last_posted_at=last_posted_at,
+            ignore_legacy_last_posted=ignore_legacy,
+        )
         if due_at is None:
             return None
         if due_at > now:
@@ -272,12 +349,23 @@ class QuizzesCog(commands.Cog):
             return None
 
         interval = max(1, int(config.config["interval_hours"]))
-        await self.features.update_config(
-            guild.id,
-            FeatureName.QUIZZES,
-            {"last_posted_at": now.isoformat()},
-        )
-        return now + timedelta(hours=interval)
+        next_run = now + timedelta(hours=interval)
+        if job_state_repo is not None:
+            await job_state_repo.upsert(
+                guild.id,
+                _AUTO_POST_JOB_KEY,
+                last_run_at=now,
+                last_success_at=now,
+                next_run_at=next_run,
+                status="ok",
+            )
+        else:
+            await self.features.update_config(
+                guild.id,
+                FeatureName.QUIZZES,
+                {"last_posted_at": now.isoformat()},
+            )
+        return next_run
 
     @staticmethod
     def _earlier(current: datetime | None, candidate: datetime | None) -> datetime | None:
@@ -288,12 +376,16 @@ class QuizzesCog(commands.Cog):
         return current
 
     async def _scheduler_cycle(self) -> datetime | None:
-        now = datetime.now(UTC)
-        await self._close_due_sessions(now)
+        now = utc_now()
+        close_retry_wake = await self._close_due_sessions(now)
 
-        next_wake: datetime | None = None
+        next_wake: datetime | None = close_retry_wake
         for guild in self.bot.guilds:
-            due_at = await self._process_auto_guild(guild, now)
+            try:
+                due_at = await self._process_auto_guild(guild, now)
+            except Exception:
+                logger.exception("Auto quiz processing failed guild_id=%s", guild.id)
+                due_at = now + _ERROR_RETRY_DELAY
             next_wake = self._earlier(next_wake, due_at)
 
         next_close = await self.repository.next_open_close()
@@ -307,7 +399,7 @@ class QuizzesCog(commands.Cog):
                 next_wake = await self._scheduler_cycle()
             except Exception:
                 logger.exception("Quiz deadline scheduler failed")
-                next_wake = datetime.now(UTC) + _ERROR_RETRY_DELAY
+                next_wake = utc_now() + _ERROR_RETRY_DELAY
 
             if self._scheduler_wake.is_set():
                 continue
@@ -315,21 +407,22 @@ class QuizzesCog(commands.Cog):
                 await self._scheduler_wake.wait()
                 continue
 
-            delay = max(0.0, (next_wake - datetime.now(UTC)).total_seconds())
-            try:
+            delay = max(0.0, (next_wake - utc_now()).total_seconds())
+            with suppress(TimeoutError):
                 await asyncio.wait_for(self._scheduler_wake.wait(), timeout=delay)
-            except TimeoutError:
-                pass
 
 
 async def setup(bot: commands.Bot) -> None:
-    database = getattr(bot, "database", None)
-    if not isinstance(database, Database):
-        raise RuntimeError("Database is not initialized before loading QuizzesCog")
-    repository = SQLAlchemyQuizRepository(database)
-    service = QuizService(repository)
-    reputation = ReputationService(SQLAlchemyReputationRepository(database))
-    resources = ResourceService(SQLAlchemyResourceRepository(database))
-    features = FeatureConfigService(SQLAlchemyFeatureConfigRepository(database))
-    bot.add_view(QuizAnswerView())
-    await bot.add_cog(QuizzesCog(bot, service, repository, reputation, resources, features))
+    runtime = require_runtime(bot, "QuizzesCog")
+    cog = QuizzesCog(
+        bot,
+        runtime.quizzes,
+        runtime.quiz_repository,
+        runtime.reputation,
+        runtime.resources,
+        runtime.features,
+        job_state=runtime.job_state,
+        database=runtime.database,
+    )
+    bot.add_view(QuizAnswerView(on_answer=cog.answer_quiz))
+    await bot.add_cog(cog)

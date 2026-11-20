@@ -351,7 +351,7 @@ async def test_notification_page_save_rejects_current_invalid_role_after_preflig
 ) -> None:
     channel_a = _TextChannel(789)
     role = _Role(5)
-    bot, resources, control, nested, snapshots, published = _notification_fixture(
+    bot, _resources, control, nested, snapshots, published = _notification_fixture(
         monkeypatch, channel_a=channel_a, channels={channel_a.id: channel_a}, role=role
     )
 

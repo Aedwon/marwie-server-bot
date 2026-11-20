@@ -1,19 +1,23 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Protocol, cast
+from collections.abc import Callable
+from typing import Any, cast
 
 import discord
 from discord.ext import commands
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from marwie_bot.config.resources import RESOURCE_TYPES, FeatureName, ResourceKey
 from marwie_bot.config.settings import Settings
+from marwie_bot.db.job_state import JobStateRepository
 from marwie_bot.features.ai_updates.repository import SQLAlchemyAIUpdatesRepository
 from marwie_bot.features.configuration.provisioning import (
     AUTO_SETUP_RESOURCES,
     AutoSetupService,
     ProvisionKind,
 )
+from marwie_bot.features.configuration.schemas import ReputationThresholds
 from marwie_bot.features.configuration.service import FeatureConfigService, ResourceService
 from marwie_bot.features.control_plane.domain import ControlActionRecord, ControlActionType
 from marwie_bot.features.control_plane.mappings import scoped_mapping_plan, serialize_mapping_review
@@ -28,26 +32,16 @@ from marwie_bot.features.control_plane.validation import (
 from marwie_bot.features.live_announcements.render import build_live_embed, build_live_view
 from marwie_bot.features.live_announcements.service import LiveAnnouncementService
 from marwie_bot.features.quizzes.service import QuizService
+from marwie_bot.features.reputation.role_sync import ReputationRoleSyncService
 from marwie_bot.features.reputation.service import ReputationService
 from marwie_bot.features.tickets.service import TicketService
-from marwie_bot.features.tickets.views import TicketPanelView
+from marwie_bot.features.tickets.views import TicketCallback, TicketPanelView
 
 logger = logging.getLogger(__name__)
-
-_DEFAULT_THRESHOLDS = {"builder": 50, "contributor": 150, "mentor": 500}
-_ROLE_KEYS = {
-    "builder": ResourceKey.BUILDER_ROLE,
-    "contributor": ResourceKey.CONTRIBUTOR_ROLE,
-    "mentor": ResourceKey.MENTOR_ROLE,
-}
 
 
 class ActionRejected(ValueError):
     """A safe operator-facing rejection of a queued browser action."""
-
-
-class ReputationRoleSync(Protocol):
-    async def _sync_roles(self, member: discord.Member, points: int) -> None: ...
 
 
 def _blueprint_kind(key: ResourceKey) -> ProvisionKind | None:
@@ -91,6 +85,9 @@ class ControlActionExecutor:
         quizzes: QuizService,
         ai_sources: SQLAlchemyAIUpdatesRepository,
         control: SQLAlchemyControlRepository,
+        role_sync: ReputationRoleSyncService | None = None,
+        job_state: JobStateRepository | None = None,
+        ticket_panel_opener_getter: Callable[[], TicketCallback | None] | None = None,
     ) -> None:
         self.bot = bot
         self.settings = settings
@@ -102,21 +99,33 @@ class ControlActionExecutor:
         self.quizzes = quizzes
         self.ai_sources = ai_sources
         self.control = control
+        self.role_sync = role_sync or ReputationRoleSyncService(resources, features)
+        self.job_state = job_state
+        self.ticket_panel_opener_getter = ticket_panel_opener_getter
 
-    async def execute(self, action: ControlActionRecord) -> dict[str, Any]:
-        guild = self.bot.get_guild(action.guild_id)
+    async def execute(
+        self,
+        action: ControlActionRecord,
+        *,
+        guild: discord.Guild | None = None,
+        actor: discord.Member | None = None,
+        session: AsyncSession | None = None,
+    ) -> dict[str, Any]:
+        if guild is None:
+            guild = self.bot.get_guild(action.guild_id)
         if guild is None:
             raise ActionRejected("Rob-bot is no longer connected to that server.")
-        actor = await self._actor(guild, action.actor_id)
+        if actor is None:
+            actor = await self._actor(guild, action.actor_id)
         self._require_actor_permission(actor, action.action_type)
         payload = validate_action_payload(action.action_type, action.payload)
 
         match action.action_type:
             case ControlActionType.SET_RESOURCE:
-                return await self._set_resource(guild, actor, payload)
+                return await self._set_resource(guild, actor, payload, session=session)
             case ControlActionType.CLEAR_RESOURCE:
                 key = ResourceKey(str(payload["key"]))
-                changed = await self.resources.clear(guild.id, key)
+                changed = await self.resources.clear(guild.id, key, session=session)
                 return {"key": key.value, "cleared": changed}
             case ControlActionType.APPLY_AUTO_SETUP:
                 return await self._apply_auto_setup(guild, actor, payload)
@@ -125,7 +134,7 @@ class ControlActionExecutor:
             case ControlActionType.SET_FEATURE:
                 feature = FeatureName(str(payload["feature"]))
                 feature_record = await self.features.set_enabled(
-                    guild.id, feature, bool(payload["enabled"])
+                    guild.id, feature, bool(payload["enabled"]), session=session
                 )
                 return {"feature": feature.value, "enabled": feature_record.enabled}
             case ControlActionType.SET_LOG_EXCLUSIONS:
@@ -133,6 +142,7 @@ class ControlActionExecutor:
                     guild.id,
                     FeatureName.MESSAGE_LOGS,
                     {"ignored_channel_ids": list(payload["channel_ids"])},
+                    session=session,
                 )
                 return {"channel_ids": list(config.config.get("ignored_channel_ids", []))}
             case ControlActionType.SAVE_NOTIFICATION_PANEL:
@@ -143,21 +153,24 @@ class ControlActionExecutor:
                     str(payload["key"]),
                     str(payload["label"]),
                     str(payload["description"]),
+                    session=session,
                 )
                 return {"key": item.key, "label": item.label, "enabled": item.enabled}
             case ControlActionType.DISABLE_TICKET_TYPE:
-                changed = await self.tickets.disable_type(guild.id, str(payload["key"]))
+                changed = await self.tickets.disable_type(
+                    guild.id, str(payload["key"]), session=session
+                )
                 return {"key": str(payload["key"]), "disabled": changed}
             case ControlActionType.REFRESH_TICKET_PANEL:
                 return await self._refresh_ticket_panel(guild)
             case ControlActionType.SET_REPUTATION_THRESHOLDS:
-                values = {
-                    "builder": int(payload["builder"]),
-                    "contributor": int(payload["contributor"]),
-                    "mentor": int(payload["mentor"]),
-                }
+                values = ReputationThresholds(
+                    builder=int(payload["builder"]),
+                    contributor=int(payload["contributor"]),
+                    mentor=int(payload["mentor"]),
+                ).to_dict()
                 await self.features.update_config(
-                    guild.id, FeatureName.REPUTATION, {"thresholds": values}
+                    guild.id, FeatureName.REPUTATION, {"thresholds": values}, session=session
                 )
                 return {"thresholds": values}
             case ControlActionType.ADJUST_REPUTATION:
@@ -168,7 +181,17 @@ class ControlActionExecutor:
                     guild.id,
                     FeatureName.QUIZZES,
                     {"interval_hours": interval, "last_posted_at": None},
+                    session=session,
                 )
+                if self.job_state is not None:
+                    await self.job_state.upsert(
+                        guild.id,
+                        "quizzes.auto_post",
+                        last_success_at=None,
+                        next_run_at=None,
+                        status="reset",
+                        session=session,
+                    )
                 return {"interval_hours": interval}
             case ControlActionType.ADD_QUIZ_QUESTION:
                 options = cast(list[str], payload["options"])
@@ -179,6 +202,7 @@ class ControlActionExecutor:
                     (options[0], options[1], options[2], options[3]),
                     int(payload["correct"]) - 1,
                     str(payload["explanation"]) or None,
+                    session=session,
                 )
                 return {"question_id": created_question.id}
             case ControlActionType.UPDATE_QUIZ_QUESTION:
@@ -191,6 +215,7 @@ class ControlActionExecutor:
                     (options[0], options[1], options[2], options[3]),
                     int(payload["correct"]) - 1,
                     str(payload["explanation"]) or None,
+                    session=session,
                 )
                 if question_record is None:
                     raise ActionRejected("That quiz question no longer exists in this server.")
@@ -200,6 +225,7 @@ class ControlActionExecutor:
                     guild.id,
                     int(payload["question_id"]),
                     bool(payload["enabled"]),
+                    session=session,
                 )
                 if question_record is None:
                     raise ActionRejected("That quiz question no longer exists in this server.")
@@ -212,6 +238,7 @@ class ControlActionExecutor:
                         str(payload["name"]),
                         str(payload["url"]),
                         str(payload["category"]),
+                        session=session,
                     )
                     return {
                         "source_id": created_source.id,
@@ -224,6 +251,7 @@ class ControlActionExecutor:
                     str(payload["name"]),
                     str(payload["url"]),
                     str(payload["category"]),
+                    session=session,
                 )
                 if updated_source is None:
                     raise ActionRejected("That AI source no longer exists in this server.")
@@ -232,7 +260,9 @@ class ControlActionExecutor:
                     "enabled": updated_source.enabled,
                 }
             case ControlActionType.DISABLE_AI_SOURCE:
-                changed = await self.ai_sources.disable_source(guild.id, int(payload["source_id"]))
+                changed = await self.ai_sources.disable_source(
+                    guild.id, int(payload["source_id"]), session=session
+                )
                 return {"source_id": int(payload["source_id"]), "disabled": changed}
             case ControlActionType.POLL_AI_SOURCES:
                 return await self._poll_ai_sources(guild)
@@ -266,7 +296,12 @@ class ControlActionExecutor:
             raise ActionRejected("Manage Server permission is required for that action.")
 
     async def _set_resource(
-        self, guild: discord.Guild, actor: discord.Member, payload: dict[str, Any]
+        self,
+        guild: discord.Guild,
+        actor: discord.Member,
+        payload: dict[str, Any],
+        *,
+        session: AsyncSession | None = None,
     ) -> dict[str, Any]:
         key = ResourceKey(str(payload["key"]))
         discord_id = int(payload["discord_id"])
@@ -279,6 +314,7 @@ class ControlActionExecutor:
             RESOURCE_TYPES[key],
             discord_id,
             actor.id,
+            session=session,
         )
         return {"key": key.value, "discord_id": record.discord_id}
 
@@ -397,7 +433,8 @@ class ControlActionExecutor:
             ),
             color=discord.Color.blurple(),
         )
-        message = await channel.send(embed=embed, view=TicketPanelView())
+        opener = self.ticket_panel_opener_getter() if self.ticket_panel_opener_getter else None
+        message = await channel.send(embed=embed, view=TicketPanelView(on_open=opener))
         return {"channel_id": channel.id, "message_id": message.id}
 
     async def _adjust_reputation(
@@ -418,9 +455,7 @@ class ControlActionExecutor:
             actor_id=actor.id,
             source_ref=str(payload["reason"]),
         )
-        cog = self.bot.get_cog("ReputationCog")
-        if cog is not None and hasattr(cog, "_sync_roles"):
-            await cast(ReputationRoleSync, cog)._sync_roles(member, total)
+        await self.role_sync.sync_member(member, total)
         return {"member_id": member.id, "total": total}
 
     async def _poll_ai_sources(self, guild: discord.Guild) -> dict[str, Any]:

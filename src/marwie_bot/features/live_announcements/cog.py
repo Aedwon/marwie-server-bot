@@ -7,15 +7,10 @@ from discord import app_commands
 from discord.ext import commands
 
 from marwie_bot.config.resources import FeatureName, ResourceKey
-from marwie_bot.config.settings import Settings
-from marwie_bot.db.session import Database
-from marwie_bot.features.configuration.repository import (
-    SQLAlchemyFeatureConfigRepository,
-    SQLAlchemyResourceRepository,
-)
 from marwie_bot.features.configuration.service import FeatureConfigService, ResourceService
 from marwie_bot.features.live_announcements.render import build_live_embed, build_live_view
 from marwie_bot.features.live_announcements.service import LiveAnnouncementService
+from marwie_bot.runtime import require_runtime
 
 logger = logging.getLogger(__name__)
 
@@ -190,17 +185,9 @@ class LiveAnnouncementsCog(commands.Cog):
 
 
 async def setup(bot: commands.Bot) -> None:
-    database = getattr(bot, "database", None)
-    if not isinstance(database, Database):
-        raise RuntimeError("Database is not initialized before loading LiveAnnouncementsCog")
-    settings = getattr(bot, "settings", None)
-    if not isinstance(settings, Settings):
-        raise RuntimeError("Settings are not initialized before loading LiveAnnouncementsCog")
-
-    resources = ResourceService(SQLAlchemyResourceRepository(database))
-    features = FeatureConfigService(SQLAlchemyFeatureConfigRepository(database))
+    runtime = require_runtime(bot, "LiveAnnouncementsCog")
     service = LiveAnnouncementService(
-        authorized_user_id=settings.mar_wie_user_id,
-        tiktok_url=settings.mar_wie_tiktok_url,
+        authorized_user_id=runtime.settings.mar_wie_user_id,
+        tiktok_url=runtime.settings.mar_wie_tiktok_url,
     )
-    await bot.add_cog(LiveAnnouncementsCog(resources, features, service))
+    await bot.add_cog(LiveAnnouncementsCog(runtime.resources, runtime.features, service))

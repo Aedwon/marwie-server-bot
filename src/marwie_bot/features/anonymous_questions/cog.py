@@ -5,14 +5,10 @@ from discord import app_commands
 from discord.ext import commands
 
 from marwie_bot.config.resources import FeatureName, ResourceKey
-from marwie_bot.db.session import Database
 from marwie_bot.features.anonymous_questions.repository import SQLAlchemyAnonymousQuestionRepository
 from marwie_bot.features.anonymous_questions.service import AnonymousQuestionService
-from marwie_bot.features.configuration.repository import (
-    SQLAlchemyFeatureConfigRepository,
-    SQLAlchemyResourceRepository,
-)
 from marwie_bot.features.configuration.service import FeatureConfigService, ResourceService
+from marwie_bot.runtime import require_runtime
 
 
 class AnonymousQuestionsCog(commands.Cog):
@@ -111,11 +107,9 @@ class AnonymousQuestionsCog(commands.Cog):
 
 
 async def setup(bot: commands.Bot) -> None:
-    database = getattr(bot, "database", None)
-    if not isinstance(database, Database):
-        raise RuntimeError("Database is not initialized before loading AnonymousQuestionsCog")
-    repository = SQLAlchemyAnonymousQuestionRepository(database)
+    runtime = require_runtime(bot, "AnonymousQuestionsCog")
+    repository = SQLAlchemyAnonymousQuestionRepository(runtime.database)
     service = AnonymousQuestionService(repository)
-    resources = ResourceService(SQLAlchemyResourceRepository(database))
-    features = FeatureConfigService(SQLAlchemyFeatureConfigRepository(database))
-    await bot.add_cog(AnonymousQuestionsCog(service, repository, resources, features))
+    await bot.add_cog(
+        AnonymousQuestionsCog(service, repository, runtime.resources, runtime.features)
+    )

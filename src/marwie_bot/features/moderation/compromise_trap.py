@@ -9,9 +9,6 @@ import discord
 from discord.ext import commands
 
 from marwie_bot.config.resources import ResourceKey
-from marwie_bot.db.session import Database
-from marwie_bot.features.configuration.repository import SQLAlchemyResourceRepository
-from marwie_bot.features.configuration.service import ResourceService
 from marwie_bot.features.moderation.compromise_trap_repository import (
     SQLAlchemyCompromiseTrapRepository,
 )
@@ -24,8 +21,7 @@ from marwie_bot.features.moderation.compromise_trap_service import (
     TrapExecutionResult,
     TrapTrigger,
 )
-from marwie_bot.features.moderation.repository import SQLAlchemyModerationRepository
-from marwie_bot.features.moderation.service import ModerationService
+from marwie_bot.runtime import require_runtime
 
 logger = logging.getLogger(__name__)
 
@@ -408,14 +404,15 @@ class CompromisedAccountTrapCog(commands.Cog):
 
 
 async def setup(bot: commands.Bot) -> None:
-    database = getattr(bot, "database", None)
-    if not isinstance(database, Database):
-        raise RuntimeError("Database is not initialized before loading CompromisedAccountTrapCog")
-
-    resources = ResourceService(SQLAlchemyResourceRepository(database))
-    incidents = SQLAlchemyCompromiseTrapRepository(database)
+    runtime = require_runtime(bot, "CompromisedAccountTrapCog")
+    incidents = SQLAlchemyCompromiseTrapRepository(runtime.database)
     trap_service = CompromiseTrapService(incidents)
-    moderation = ModerationService(SQLAlchemyModerationRepository(database))
     await bot.add_cog(
-        CompromisedAccountTrapCog(bot, resources, trap_service, moderation, incidents)
+        CompromisedAccountTrapCog(
+            bot,
+            runtime.resources,
+            trap_service,
+            runtime.moderation,
+            incidents,
+        )
     )

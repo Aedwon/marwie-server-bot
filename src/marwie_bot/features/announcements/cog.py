@@ -7,9 +7,8 @@ from discord import app_commands
 from discord.ext import commands
 
 from marwie_bot.config.resources import FeatureName
-from marwie_bot.db.session import Database
-from marwie_bot.features.configuration.repository import SQLAlchemyFeatureConfigRepository
 from marwie_bot.features.configuration.service import FeatureConfigService
+from marwie_bot.runtime import require_runtime
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,8 +168,5 @@ class AnnouncementsCog(commands.Cog):
 
 
 async def setup(bot: commands.Bot) -> None:
-    database = getattr(bot, "database", None)
-    if not isinstance(database, Database):
-        raise RuntimeError("Database is not initialized before loading AnnouncementsCog")
-    features = FeatureConfigService(SQLAlchemyFeatureConfigRepository(database))
-    await bot.add_cog(AnnouncementsCog(features))
+    runtime = require_runtime(bot, "AnnouncementsCog")
+    await bot.add_cog(AnnouncementsCog(runtime.features))

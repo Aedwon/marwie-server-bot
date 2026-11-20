@@ -394,7 +394,8 @@ def test_admin_commands_have_runtime_administrator_checks() -> None:
     deploy = AnonymousMessagesCog.anon_group.get_command("deploy")
     sync = AnonymousMessagesCog.anon_group.get_command("sync")
 
-    assert deploy is not None and sync is not None
+    assert deploy is not None
+    assert sync is not None
     assert deploy.default_permissions is not None
     assert sync.default_permissions is not None
     assert deploy.default_permissions.administrator is True

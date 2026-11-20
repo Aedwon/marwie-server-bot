@@ -1,6 +1,7 @@
 from datetime import UTC, datetime
 
 import pytest
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from marwie_bot.features.tickets.service import TicketRecord, TicketService, TicketTypeRecord
 
@@ -11,7 +12,7 @@ class FakeTickets:
         self.active: TicketRecord | None = None
 
     async def list_types(
-        self, guild_id: int, *, enabled_only: bool = True
+        self, guild_id: int, *, enabled_only: bool = True, session: AsyncSession | None = None
     ) -> list[TicketTypeRecord]:
         return [
             item
@@ -20,13 +21,21 @@ class FakeTickets:
         ]
 
     async def upsert_type(
-        self, guild_id: int, key: str, label: str, description: str
+        self,
+        guild_id: int,
+        key: str,
+        label: str,
+        description: str,
+        *,
+        session: AsyncSession | None = None,
     ) -> TicketTypeRecord:
         item = TicketTypeRecord(guild_id, key, label, description, True)
         self.types[(guild_id, key)] = item
         return item
 
-    async def disable_type(self, guild_id: int, key: str) -> bool:
+    async def disable_type(
+        self, guild_id: int, key: str, *, session: AsyncSession | None = None
+    ) -> bool:
         item = self.types.get((guild_id, key))
         if item is None:
             return False

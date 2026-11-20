@@ -17,7 +17,8 @@ sys.modules.setdefault("asyncpg", ModuleType("asyncpg"))
 
 MODULE_PATH = Path(__file__).resolve().parents[1] / "tools" / "migrate_sqlite_to_postgres.py"
 SPEC = importlib.util.spec_from_file_location("migrate_sqlite_to_postgres", MODULE_PATH)
-assert SPEC is not None and SPEC.loader is not None
+assert SPEC is not None
+assert SPEC.loader is not None
 cutover = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = cutover
 SPEC.loader.exec_module(cutover)

@@ -2,7 +2,7 @@
 
 This is the canonical operating manual for Rob-bot's slash commands. It documents the behavior currently implemented in `src/marwie_bot/features/`.
 
-Rob-bot currently registers **45 slash commands**.
+Rob-bot currently registers **46 slash commands**.
 
 ## How to read this manual
 
@@ -54,59 +54,60 @@ This also applies to read-only commands such as `/ping`, `/rank`, `/profile`, `/
 8. `/setup role`
 9. `/setup feature`
 10. `/setup log-ignore`
-11. `/setup status`
+11. `/setup telemetry`
+12. `/setup status`
 
 ### Moderation
 
-12. `/warn`
-13. `/timeout`
-14. `/kick`
-15. `/ban`
-16. `/unban`
-17. `/history`
+13. `/warn`
+14. `/timeout`
+15. `/kick`
+16. `/ban`
+17. `/unban`
+18. `/history`
 
 ### Tickets and announcements
 
-18. `/ticket-type add`
-19. `/ticket-type disable`
-20. `/ticket-type list`
-21. `/ticket-panel post`
-22. `/announce`
-23. `/live`
+19. `/ticket-type add`
+20. `/ticket-type disable`
+21. `/ticket-type list`
+22. `/ticket-panel post`
+23. `/announce`
+24. `/live`
 
 ### Reputation
 
-24. `/rank`
-25. `/profile`
-26. `/leaderboard`
-27. `/reputation award`
-28. `/reputation thresholds`
+25. `/rank`
+26. `/profile`
+27. `/leaderboard`
+28. `/reputation award`
+29. `/reputation thresholds`
 
 ### Quizzes and anonymous features
 
-29. `/quiz add`
-30. `/quiz start`
-31. `/quiz schedule`
-32. `/anonask`
-33. `/anonwho`
-34. `/anon deploy`
-35. `/anon sync`
+30. `/quiz add`
+31. `/quiz start`
+32. `/quiz schedule`
+33. `/anonask`
+34. `/anonwho`
+35. `/anon deploy`
+36. `/anon sync`
 
 ### Coworking and collaboration
 
-36. `/pomodoro start`
-37. `/pomodoro status`
-38. `/pomodoro stop`
-39. `/lfg`
+37. `/pomodoro start`
+38. `/pomodoro status`
+39. `/pomodoro stop`
+40. `/lfg`
 
 ### AI updates, analytics, and showcase
 
-40. `/ai-source add`
-41. `/ai-source list`
-42. `/ai-source disable`
-43. `/ai-source poll`
-44. `/analytics`
-45. `/app-of-week`
+41. `/ai-source add`
+42. `/ai-source list`
+43. `/ai-source disable`
+44. `/ai-source poll`
+45. `/analytics`
+46. `/app-of-week`
 
 ---
 
@@ -150,7 +151,7 @@ If discovery still requires a mutation, Rob-bot shows a second private plan befo
 - creating a missing text channel, voice channel, Forum Channel, category, or role;
 - posting or refreshing the Live Notifications self-role panel.
 
-Pressing **Approve changes** applies only the listed mutations. Pressing **Decline changes** keeps any safe existing-resource bindings discovered during the first phase, but does not create or modify Discord resources.
+Pressing **Approve changes** applies only the listed mutations. Rob-bot rechecks Administrator permission at this step and denies approval if it cannot verify that permission. Pressing **Decline changes** keeps any safe existing-resource bindings discovered during the first phase, but does not create or modify Discord resources.
 
 Rob-bot never automatically deletes, renames, moves, or merges existing server resources. It also does not delete duplicates left by an older setup run.
 
@@ -345,13 +346,56 @@ To restore logging:
 
 ---
 
+## `/setup telemetry`
+
+**Syntax:** `/setup telemetry [enabled] [mode] [add_channel] [remove_channel]`
+
+**Permission:** Administrator.
+
+**What happens:** Configures opt-in passive guild message and voice telemetry for the current server. It updates the `analytics` feature configuration atomically while preserving the `analytics` feature flag and unrelated configuration keys such as `report_cadence_hours` and `excluded_channel_ids`, then invalidates the passive listener eligibility cache immediately.
+
+Only aggregate hourly and daily counts (`human_messages` and `voice_member_minutes`) are collected when enabled; user IDs, channel IDs, and message content are never stored.
+
+| Parameter | Required | Accepted input | Meaning |
+| --- | --- | --- | --- |
+| `enabled` | yes | Boolean `true` or `false` | `true` enables passive telemetry collection; `false` disables it. |
+| `mode` | no | `explicit` or `public_non_sensitive` | Channel selection mode. `explicit` (the initial default) counts only channels in `allowed_channel_ids`; `public_non_sensitive` counts all public non-sensitive channels. If omitted, keeps the current mode. |
+| `add_channel` | no | Existing Discord text or voice channel | Adds the channel ID to `allowed_channel_ids` if not already present. |
+| `remove_channel` | no | Existing Discord text or voice channel | Removes the channel ID from `allowed_channel_ids`. |
+
+**Privacy rules and exclusions:**
+
+- Channels and voice channels where `@everyone` does not have `View Channel` permission are always excluded, even if listed in `allowed_channel_ids`.
+- Private threads are always excluded, even when their parent channel is public and allowlisted.
+- Sensitive mapped channels (`moderation_log`, `message_log`, `bot_log`, `ticket_panel`, `ticket_logs`, `ticket_category` children, `anon_questions`, `anon_messages_panel`, `anon_messages_submissions`, `anon_messages_audit_log`, `compromised_account_trap`), `message_logs.ignored_channel_ids`, and `analytics.excluded_channel_ids` are always excluded.
+- Both `/setup feature feature:analytics enabled:true` (the default) and `passive_enabled:true` must be active for passive telemetry to record events.
+
+**Failure conditions:**
+
+- Passing the same channel to both `add_channel` and `remove_channel` in one invocation is rejected with an ephemeral error without modifying stored configuration.
+- Running outside a server is rejected.
+
+**Example usage:**
+
+`/setup telemetry enabled:true mode:explicit add_channel:#general`
+
+To switch to all public non-sensitive channels:
+
+`/setup telemetry enabled:true mode:public_non_sensitive`
+
+To disable passive telemetry:
+
+`/setup telemetry enabled:false`
+
+---
+
 ## `/setup status`
 
 **Syntax:** `/setup status`
 
 **Permission:** Administrator.
 
-**What happens:** Shows the current server resource mappings in an ephemeral embed. Role and channel mappings resolve to mentions when the Discord object still exists. Missing objects are marked as stale. Forum-tag mappings are shown by stored tag ID.
+**What happens:** Shows a 2-page private setup status summary with `Previous` and `Next` pagination controls bound to the invoking user. Page 1 (`Bot setup: Discord resources`) lists configured Discord resources, resolves existing roles and channels to mentions, marks missing objects as `(stale)` with a stale count in the footer, and displays forum-tag mappings by stored tag ID. Page 2 (`Bot setup: Features and settings`) lists every feature flag with its `enabled` or `disabled` state and summarizes typed settings such as custom reputation thresholds, quiz intervals, ignored log channel counts, anonymous question limits, and passive telemetry configuration.
 
 **Parameters:** None.
 
@@ -487,7 +531,7 @@ Ban and request deletion of the previous 24 hours of the member's messages:
 | `user_id` | yes | Numeric Discord user ID supplied as text | ID of the banned user. Usernames, display names, and mentions are not accepted by the parser. |
 | `reason` | yes | Text, 1 to 1000 characters | Reason passed to Discord and stored in the moderation case. |
 
-This command does not use the member hierarchy validator because a banned account is no longer a guild member. The current implementation also does not check the `moderation` feature toggle before unbanning.
+This command does not use the member hierarchy validator because a banned account is no longer a guild member. `/unban` checks the `moderation` feature toggle and rechecks live Ban Members permissions for both the moderator and Rob-bot before unbanning.
 
 **Example usage:**
 
@@ -501,7 +545,7 @@ This command does not use the member hierarchy validator because a banned accoun
 
 **Permission:** Moderate Members.
 
-**What happens:** Reads up to the 10 most recent moderation cases for the selected current server member and shows them privately. Each entry includes action, moderator, reason, time, and an expiry timestamp when the case has one.
+**What happens:** Reads the full moderation history for the selected current server member and displays it privately 5 cases per page, newest cases first. Each case entry includes case ID, action, moderator, reason, created time, and an expiry timestamp when the case has one. When at least one case exists, `Previous` and `Next` pagination controls bound to the invoking user navigate across pages with a `Page X of Y (N total)` footer indicator.
 
 | Parameter | Required | Accepted input | Meaning |
 | --- | --- | --- | --- |
@@ -606,8 +650,8 @@ The panel and ticket buttons are Discord component interactions, not slash comma
 - A member may have only one active `open` or `claimed` ticket at a time.
 - Choosing a type creates a private `ticket-<username>` text channel under the configured `ticket_category`, grants the opener access, records the ticket, and posts persistent ticket controls.
 - **Claim:** requires Manage Channels or Moderate Members and records the staff member who claimed it.
-- **Close:** requires Manage Channels or Moderate Members. The optional close reason is at most 1000 characters. Blank reasons become `Closed by staff.`. Closing hides the channel from the opener, prefixes its name with `closed-`, records the closure, and attempts to send a transcript of up to 500 messages to the configured `ticket_logs` channel.
-- **Reopen:** requires Manage Channels or Moderate Members. It restores the opener's access and removes the `closed-` prefix when possible.
+- **Close:** requires Manage Channels or Moderate Members. The optional close reason is at most 1000 characters. Blank reasons become `Closed by staff.`. Closing hides the channel from the opener, prefixes its name with `closed-`, records the closure, and attempts to send a transcript of up to 500 messages to the configured `ticket_logs` channel. The close reply reports whether Discord accepted the transcript.
+- **Reopen:** requires Manage Channels or Moderate Members. It restores the opener's access and removes the `closed-` prefix when possible. Reopening is blocked while the opener has another active ticket.
 
 ---
 
@@ -684,7 +728,7 @@ If the Live Notifications role exists but is not mentionable and Rob-bot lacks p
 
 **Permission:** Anyone.
 
-**What happens:** Shows a reputation profile titled `Reputation rank` with the selected member's points, numerical rank, current tier, and counts of reputation-event types. If `member` is omitted, the caller is used.
+**What happens:** Shows a compact card titled `Reputation rank` with the selected member's current tier (`Member`, `Builder`, `Contributor`, or `Mentor`), competition rank, total points, and a progress bar toward the next tier (or `Mentor (max tier reached)` at the top tier). If `member` is omitted, the caller is used.
 
 | Parameter | Required | Accepted input | Meaning |
 | --- | --- | --- | --- |
@@ -706,7 +750,7 @@ The result is a normal channel response after the private confirmation, not an e
 
 **Permission:** Anyone.
 
-**What happens:** Shows the same underlying reputation data as `/rank`, but with the `Community profile` title. Omit `member` to inspect yourself.
+**What happens:** Shows a detailed card titled `Community profile` with the selected member's current tier, competition rank, total points, tier progress, server quiz accuracy, and reputation activity breakdown by event kind. Omit `member` to inspect yourself.
 
 | Parameter | Required | Accepted input | Meaning |
 | --- | --- | --- | --- |
@@ -724,7 +768,7 @@ The result is a normal channel response after the private confirmation, not an e
 
 **Permission:** Anyone.
 
-**What happens:** Shows the top 10 reputation totals in the current server, ordered by rank. The response is visible in the channel after approval.
+**What happens:** Shows a paginated reputation leaderboard titled `Reputation leaderboard` with 10 members per page and `Previous` and `Next` controls bound to the invoking user. Rankings use standard competition ranking (`#1`, `#1`, `#3` on ties), matching `/rank` and `/profile`, with a `Page X of Y (N ranked)` footer. The response is visible in the channel after approval.
 
 **Parameters:** None.
 
@@ -1149,21 +1193,25 @@ With background tasks enabled, enabled sources are still polled automatically ev
 
 ## `/analytics`
 
-**Syntax:** `/analytics`
+**Syntax:** `/analytics [period]`
 
 **Permission:** Manage Server.
 
-**What happens:** After approval, Rob-bot privately builds an aggregate report for the exact previous 168-hour UTC window `[period_start, period_end)`. The report includes moderation cases, tickets opened, tickets closed by `closed_at`, quiz answers, quiz accuracy, anonymous questions, and reputation events. If there are no quiz answers, quiz accuracy is shown as `No answers in this period`.
+**What happens:** After approval, Rob-bot builds a private aggregate report for the selected rolling UTC window `[period_start, period_end)` and defaults to `7d` (the previous 168-hour UTC window). The reply includes an invoker-bound period picker (`1d`, `3d`, `7d`, `2w`, `1m`, `all`) and four category tabs (`Overview`, `Operations`, `Community`, `Activity`) with trend sparklines and coverage notices. The report covers moderation cases, tickets opened, tickets closed (closure events and distinct tickets closed), tickets reopened, open ticket backlog, median close time, quiz answers, quiz accuracy, published anonymous questions and messages, reputation events, and optional passive message and voice activity when enabled. If there are no quiz answers, quiz accuracy is shown as `No answers` (No answers in this period).
 
 The report is aggregate-only and does not include member-level or raw activity data.
 
-**Parameters:** None.
+| Parameter | Required | Accepted input | Meaning |
+| --- | --- | --- | --- |
+| `period` | no | `1d`, `3d`, `7d`, `2w`, `1m`, or `all`; default `7d` | Rolling UTC window to inspect initially. |
 
 This command reads the report on demand and replies privately. Separately, the background automation checks every 6 hours whether a weekly analytics post is due in the configured `analytics` channel.
 
 **Example usage:**
 
 `/analytics`
+
+`/analytics period:1m`
 
 ---
 
@@ -1173,7 +1221,7 @@ This command reads the report on demand and replies privately. Separately, the b
 
 **Permission:** Manage Server.
 
-**What happens:** Validates that the selected Discord thread belongs to the configured `showcase_forum` and has not already been spotlighted. It then posts an `App of the Week` embed in the configured `app_of_the_week` text channel with the thread mention, title, and current discussion message count. The selection is persisted so the same thread is not spotlighted again.
+**What happens:** Validates that the selected Discord thread belongs to the configured `showcase_forum` and has not already been spotlighted. It then posts an `App of the Week` embed in the configured `app_of_the_week` text channel with the thread mention, title, and current discussion message count. Rob-bot reserves the thread before sending the embed. A Discord error that confirms the embed was not sent releases the reservation for retry. If delivery is uncertain, Rob-bot keeps the reservation to prevent a duplicate spotlight.
 
 | Parameter | Required | Accepted input | Meaning |
 | --- | --- | --- | --- |
@@ -1191,7 +1239,7 @@ With background tasks enabled, Rob-bot also checks every 12 hours whether seven 
 
 # Related non-slash behavior
 
-These are part of Rob-bot's operating surface but are not among the 45 slash commands.
+These are part of Rob-bot's operating surface but are not among the 46 slash commands.
 
 ## Live Notifications self-role panel
 

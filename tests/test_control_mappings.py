@@ -202,7 +202,7 @@ def test_mapping_review_projects_only_approved_resources_and_groups_them() -> No
     assert all_keys <= {key.value for key in APPROVED_KEYS}
     assert not all_keys & {key.value for key in EXCLUDED_KEYS}
     assert proposed["ticket_panel"]["group"] == "channels"
-    assert proposed["live_ping_role"] if "live_ping_role" in proposed else True
+    assert proposed.get("live_ping_role", True)
     assert proposed["announcements"]["group"] == "channels"
     assert proposed["showcase_forum"]["kind"] == "forum"
     assert review["quiet"] is False
@@ -298,7 +298,7 @@ def test_scoped_action_is_administrator_only_and_validates_exact_review_intent()
 
 def test_scoped_action_validation_rejects_disallowed_unreviewed_resources() -> None:
     action = _scoped_action_type()
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="not managed by Mappings"):
         validate_action_payload(
             action,
             {

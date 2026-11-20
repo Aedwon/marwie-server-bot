@@ -90,9 +90,10 @@ def _require_ownership(page_key: str, action_type: str, payload: dict[str, Any])
     if allowed is None or action_type not in allowed:
         raise ValueError("That change does not belong to this Control page.")
 
-    if action_type == "set_feature":
-        if str(payload.get("feature", "")) not in FEATURE_OWNER.get(page_key, frozenset()):
-            raise ValueError("That feature is owned by a different Control page.")
+    if action_type == "set_feature" and str(payload.get("feature", "")) not in FEATURE_OWNER.get(
+        page_key, frozenset()
+    ):
+        raise ValueError("That feature is owned by a different Control page.")
 
     if action_type in {"set_resource", "clear_resource"}:
         expected = (

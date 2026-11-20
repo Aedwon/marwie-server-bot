@@ -16,6 +16,7 @@ async def upgrade_database(database_url: str) -> None:
     ensure_sqlite_parent(normalized)
 
     config = Config(str(PROJECT_ROOT / "alembic.ini"))
+    config.attributes["explicit_database_url"] = normalized
     config.set_main_option("script_location", str(PROJECT_ROOT / "migrations"))
     config.set_main_option("sqlalchemy.url", normalized.replace("%", "%%"))
     await asyncio.to_thread(command.upgrade, config, "head")

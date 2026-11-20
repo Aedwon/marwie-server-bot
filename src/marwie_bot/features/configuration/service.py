@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from marwie_bot.config.resources import RESOURCE_TYPES, FeatureName, ResourceKey, ResourceType
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,7 +31,9 @@ class FeatureConfigRecord:
 class ResourceRepository(Protocol):
     async def get(self, guild_id: int, key: ResourceKey) -> GuildResourceRecord | None: ...
 
-    async def list_for_guild(self, guild_id: int) -> list[GuildResourceRecord]: ...
+    async def list_for_guild(
+        self, guild_id: int, *, session: AsyncSession | None = None
+    ) -> list[GuildResourceRecord]: ...
 
     async def set(
         self,
@@ -36,21 +42,38 @@ class ResourceRepository(Protocol):
         resource_type: ResourceType,
         discord_id: int,
         updated_by: int,
+        *,
+        session: AsyncSession | None = None,
     ) -> GuildResourceRecord: ...
 
-    async def clear(self, guild_id: int, key: ResourceKey) -> bool: ...
+    async def clear(
+        self, guild_id: int, key: ResourceKey, *, session: AsyncSession | None = None
+    ) -> bool: ...
 
 
 class FeatureConfigRepository(Protocol):
-    async def get(self, guild_id: int, feature: FeatureName) -> FeatureConfigRecord | None: ...
+    async def get(
+        self,
+        guild_id: int,
+        feature: FeatureName,
+        *,
+        session: AsyncSession | None = None,
+    ) -> FeatureConfigRecord | None: ...
 
-    async def list_for_guild(self, guild_id: int) -> list[FeatureConfigRecord]: ...
+    async def list_for_guild(
+        self,
+        guild_id: int,
+        *,
+        session: AsyncSession | None = None,
+    ) -> list[FeatureConfigRecord]: ...
 
     async def set_enabled(
         self,
         guild_id: int,
         feature: FeatureName,
         enabled: bool,
+        *,
+        session: AsyncSession | None = None,
     ) -> FeatureConfigRecord: ...
 
     async def set(
@@ -59,6 +82,17 @@ class FeatureConfigRepository(Protocol):
         feature: FeatureName,
         enabled: bool,
         config: dict[str, Any],
+        *,
+        session: AsyncSession | None = None,
+    ) -> FeatureConfigRecord: ...
+
+    async def patch_config(
+        self,
+        guild_id: int,
+        feature: FeatureName,
+        values: Mapping[str, Any],
+        *,
+        session: AsyncSession | None = None,
     ) -> FeatureConfigRecord: ...
 
 
@@ -69,7 +103,11 @@ class ResourceService:
     async def get(self, guild_id: int, key: ResourceKey) -> GuildResourceRecord | None:
         return await self.repository.get(guild_id, key)
 
-    async def list_for_guild(self, guild_id: int) -> list[GuildResourceRecord]:
+    async def list_for_guild(
+        self, guild_id: int, *, session: AsyncSession | None = None
+    ) -> list[GuildResourceRecord]:
+        if session is not None:
+            return await self.repository.list_for_guild(guild_id, session=session)
         return await self.repository.list_for_guild(guild_id)
 
     async def set_resource(
@@ -79,6 +117,8 @@ class ResourceService:
         resource_type: ResourceType,
         discord_id: int,
         updated_by: int,
+        *,
+        session: AsyncSession | None = None,
     ) -> GuildResourceRecord:
         expected = RESOURCE_TYPES[key]
         if expected != resource_type:
@@ -89,6 +129,7 @@ class ResourceService:
             resource_type=resource_type,
             discord_id=discord_id,
             updated_by=updated_by,
+            session=session,
         )
 
     async def set_channel(
@@ -100,8 +141,10 @@ class ResourceService:
     ) -> GuildResourceRecord:
         return await self.set_resource(guild_id, key, ResourceType.CHANNEL, channel_id, updated_by)
 
-    async def clear(self, guild_id: int, key: ResourceKey) -> bool:
-        return await self.repository.clear(guild_id, key)
+    async def clear(
+        self, guild_id: int, key: ResourceKey, *, session: AsyncSession | None = None
+    ) -> bool:
+        return await self.repository.clear(guild_id, key, session=session)
 
 
 class FeatureConfigService:
@@ -126,34 +169,65 @@ class FeatureConfigService:
         feature: FeatureName,
         *,
         default_enabled: bool = True,
+        session: AsyncSession | None = None,
+        fresh: bool = False,
     ) -> FeatureConfigRecord:
+        if session is not None or fresh:
+            record = await self.repository.get(guild_id, feature, session=session)
+            if record is not None:
+                return record
+            return FeatureConfigRecord(guild_id, feature, default_enabled, {})
         for record in await self._persisted_for_guild(guild_id):
             if record.feature is feature:
                 return record
         return FeatureConfigRecord(guild_id, feature, default_enabled, {})
 
-    async def list_for_guild(self, guild_id: int) -> list[FeatureConfigRecord]:
-        persisted = {record.feature: record for record in await self._persisted_for_guild(guild_id)}
+    async def list_for_guild(
+        self,
+        guild_id: int,
+        *,
+        session: AsyncSession | None = None,
+        fresh: bool = False,
+    ) -> list[FeatureConfigRecord]:
+        if session is not None or fresh:
+            rows = await self.repository.list_for_guild(guild_id, session=session)
+        else:
+            rows = await self._persisted_for_guild(guild_id)
+        persisted = {record.feature: record for record in rows}
         return [
             persisted.get(feature, FeatureConfigRecord(guild_id, feature, True, {}))
             for feature in FeatureName
         ]
 
-    async def is_enabled(self, guild_id: int, feature: FeatureName) -> bool:
-        return (await self.get(guild_id, feature)).enabled
+    async def is_enabled(
+        self,
+        guild_id: int,
+        feature: FeatureName,
+        *,
+        session: AsyncSession | None = None,
+    ) -> bool:
+        return (await self.get(guild_id, feature, session=session)).enabled
 
     async def set_enabled(
-        self, guild_id: int, feature: FeatureName, enabled: bool
+        self,
+        guild_id: int,
+        feature: FeatureName,
+        enabled: bool,
+        *,
+        session: AsyncSession | None = None,
     ) -> FeatureConfigRecord:
-        return await self.repository.set_enabled(guild_id, feature, enabled)
+        record = await self.repository.set_enabled(guild_id, feature, enabled, session=session)
+        self._load_tasks.pop(guild_id, None)
+        return record
 
     async def update_config(
         self,
         guild_id: int,
         feature: FeatureName,
-        values: dict[str, Any],
+        values: Mapping[str, Any],
+        *,
+        session: AsyncSession | None = None,
     ) -> FeatureConfigRecord:
-        current = await self.get(guild_id, feature)
-        merged = dict(current.config)
-        merged.update(values)
-        return await self.repository.set(guild_id, feature, current.enabled, merged)
+        record = await self.repository.patch_config(guild_id, feature, values, session=session)
+        self._load_tasks.pop(guild_id, None)
+        return record

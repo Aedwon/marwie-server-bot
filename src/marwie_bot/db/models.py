@@ -9,15 +9,18 @@ from sqlalchemy import (
     Boolean,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
 from marwie_bot.db.base import Base
+from marwie_bot.db.types import UTCDateTime, utc_now
 
 
 class Guild(Base):
@@ -69,6 +72,10 @@ class FeatureFlag(Base):
 
 class ModerationCase(Base):
     __tablename__ = "moderation_cases"
+    __table_args__ = (
+        Index("ix_moderation_cases_guild_created_at", "guild_id", "created_at"),
+        Index("ix_moderation_cases_guild_target_created_at", "guild_id", "target_id", "created_at"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     guild_id: Mapped[int] = mapped_column(
@@ -80,6 +87,9 @@ class ModerationCase(Base):
     reason: Mapped[str] = mapped_column(Text, nullable=False)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     metadata_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    delivery_status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="applied", server_default=text("'applied'")
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False, index=True
     )
@@ -99,6 +109,10 @@ class TicketType(Base):
 
 class Ticket(Base):
     __tablename__ = "tickets"
+    __table_args__ = (
+        Index("ix_tickets_guild_created_at", "guild_id", "created_at"),
+        Index("ix_tickets_guild_closed_at", "guild_id", "closed_at"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     guild_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
@@ -117,6 +131,9 @@ class Ticket(Base):
 
 class TicketEvent(Base):
     __tablename__ = "ticket_events"
+    __table_args__ = (
+        Index("ix_ticket_events_guild_event_created_at", "guild_id", "event", "created_at"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     ticket_id: Mapped[int] = mapped_column(
@@ -144,6 +161,15 @@ class TemporaryVoiceChannel(Base):
 
 class ReputationEvent(Base):
     __tablename__ = "reputation_events"
+    __table_args__ = (
+        Index(
+            "ix_reputation_events_guild_user_kind_created_at",
+            "guild_id",
+            "user_id",
+            "kind",
+            "created_at",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     guild_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
@@ -199,11 +225,15 @@ class QuizSession(Base):
     starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     closes_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    result_posted_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
 
 
 class QuizAnswer(Base):
     __tablename__ = "quiz_answers"
-    __table_args__ = (UniqueConstraint("session_id", "user_id", name="uq_quiz_answer_user"),)
+    __table_args__ = (
+        UniqueConstraint("session_id", "user_id", name="uq_quiz_answer_user"),
+        Index("ix_quiz_answers_guild_answered_at", "guild_id", "answered_at"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     session_id: Mapped[int] = mapped_column(
@@ -274,6 +304,8 @@ class PomodoroSession(Base):
     channel_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     ends_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     status: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
+    completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    delivery_status: Mapped[str | None] = mapped_column(String(24), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -290,6 +322,8 @@ class AIUpdateSource(Base):
     category: Mapped[str] = mapped_column(String(50), nullable=False)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class AIUpdateItem(Base):
@@ -306,6 +340,13 @@ class AIUpdateItem(Base):
     url: Mapped[str] = mapped_column(String(1500), nullable=False)
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     posted_message_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    delivery_status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="pending", server_default=text("'pending'")
+    )
+    delivery_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -313,6 +354,9 @@ class AIUpdateItem(Base):
 
 class ShowcaseSpotlight(Base):
     __tablename__ = "showcase_spotlights"
+    __table_args__ = (
+        UniqueConstraint("guild_id", "thread_id", name="uq_showcase_spotlights_guild_thread"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     guild_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
@@ -357,4 +401,28 @@ class CompromisedAccountIncident(Base):
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class GuildJobState(Base):
+    """Per-guild operational watermark and cursor state for background jobs."""
+
+    __tablename__ = "guild_job_state"
+
+    guild_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("guilds.guild_id", ondelete="CASCADE"), primary_key=True
+    )
+    job_key: Mapped[str] = mapped_column(String(100), primary_key=True)
+    last_run_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    last_success_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    next_run_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    cursor_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="idle")
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+        onupdate=utc_now,
+        server_default=func.now(),
     )

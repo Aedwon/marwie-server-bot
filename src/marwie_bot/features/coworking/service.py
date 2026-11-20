@@ -13,6 +13,8 @@ class PomodoroRecord:
     channel_id: int
     ends_at: datetime
     status: str
+    completed_at: datetime | None = None
+    delivery_status: str | None = None
 
 
 class PomodoroRepository(Protocol):
@@ -22,7 +24,14 @@ class PomodoroRepository(Protocol):
         self, guild_id: int, user_id: int, channel_id: int, ends_at: datetime
     ) -> PomodoroRecord: ...
 
-    async def stop(self, session_id: int, status: str) -> PomodoroRecord | None: ...
+    async def stop(
+        self,
+        session_id: int,
+        status: str,
+        *,
+        completed_at: datetime | None = None,
+        delivery_status: str | None = None,
+    ) -> PomodoroRecord | None: ...
 
     async def due(self, now: datetime) -> list[PomodoroRecord]: ...
 

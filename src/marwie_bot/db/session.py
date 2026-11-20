@@ -4,14 +4,17 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy import event
-from sqlalchemy.engine import make_url
+from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
     async_sessionmaker,
     create_async_engine,
 )
+
+_sqlite_begin_immediate: ContextVar[bool] = ContextVar("sqlite_begin_immediate", default=False)
 
 
 def normalize_database_url(database_url: str) -> str:
@@ -47,19 +50,6 @@ def ensure_sqlite_parent(database_url: str) -> None:
     Path(url.database).expanduser().parent.mkdir(parents=True, exist_ok=True)
 
 
-class _ManagedAsyncSession(AsyncSession):
-    async def commit(self) -> None:
-        if self.info.get("_rob_defer_commit"):
-            await self.flush()
-            return
-        await super().commit()
-
-    async def rollback(self) -> None:
-        if self.info.get("_rob_defer_commit"):
-            self.info["_rob_rollback_only"] = True
-        await super().rollback()
-
-
 class Database:
     def __init__(self, database_url: str, *, read_only: bool = False) -> None:
         self.url = normalize_database_url(database_url)
@@ -67,73 +57,71 @@ class Database:
         ensure_sqlite_parent(self.url)
         self.engine = create_async_engine(self.url, pool_pre_ping=True)
 
-        if read_only and make_url(self.url).drivername.startswith("sqlite"):
+        parsed_url = make_url(self.url)
+        self._is_sqlite = parsed_url.get_backend_name() == "sqlite"
+        if self._is_sqlite:
+            is_file_backed = (
+                parsed_url.database is not None
+                and bool(parsed_url.database)
+                and ":memory:" not in parsed_url.database
+            )
 
             @event.listens_for(self.engine.sync_engine, "connect")
-            def _enable_query_only(
-                dbapi_connection: object,
+            def _configure_sqlite_connection(
+                dbapi_connection: Any,
                 _connection_record: object,
             ) -> None:
-                cursor = dbapi_connection.cursor()  # type: ignore[attr-defined]
+                dbapi_connection.isolation_level = None
+                cursor = dbapi_connection.cursor()
                 try:
-                    cursor.execute("PRAGMA query_only=ON")
+                    cursor.execute("PRAGMA foreign_keys=ON")
+                    cursor.execute("PRAGMA busy_timeout=5000")
+                    if is_file_backed and not read_only:
+                        cursor.execute("PRAGMA journal_mode=WAL")
+                        cursor.execute("PRAGMA synchronous=NORMAL")
+                    if read_only:
+                        cursor.execute("PRAGMA query_only=ON")
                 finally:
                     cursor.close()
+
+            @event.listens_for(self.engine.sync_engine, "begin")
+            def _begin_sqlite_transaction(conn: Connection) -> None:
+                conn.exec_driver_sql(
+                    "BEGIN IMMEDIATE" if _sqlite_begin_immediate.get() else "BEGIN"
+                )
 
         self.session_factory = async_sessionmaker(
             self.engine,
             expire_on_commit=False,
-            class_=_ManagedAsyncSession,
-        )
-        self._ambient_session: ContextVar[_ManagedAsyncSession | None] = ContextVar(
-            f"rob_database_session_{id(self)}",
-            default=None,
+            class_=AsyncSession,
         )
 
     @asynccontextmanager
-    async def session(self) -> AsyncIterator[AsyncSession]:
-        ambient = self._ambient_session.get()
-        if ambient is not None:
-            yield ambient
-            return
+    async def read_session(self) -> AsyncIterator[AsyncSession]:
+        """Open a read session that closes on exit."""
+        async with self.session_factory() as session:
+            yield session
 
+    @asynccontextmanager
+    async def unit_of_work(self, *, immediate: bool = False) -> AsyncIterator[AsyncSession]:
+        """Open one explicit transaction that commits on clean exit and rolls back on error."""
+        async with self.session_factory() as session, session.begin():
+            if immediate and self._is_sqlite:
+                token = _sqlite_begin_immediate.set(True)
+                try:
+                    await session.connection()
+                finally:
+                    _sqlite_begin_immediate.reset(token)
+            yield session
+
+    @asynccontextmanager
+    async def session(self) -> AsyncIterator[AsyncSession]:
         async with self.session_factory() as session:
             try:
                 yield session
             except Exception:
                 await session.rollback()
                 raise
-
-    @asynccontextmanager
-    async def transaction(self) -> AsyncIterator[AsyncSession]:
-        ambient = self._ambient_session.get()
-        if ambient is not None:
-            yield ambient
-            return
-
-        async with self.session_factory() as session:
-            session.info["_rob_defer_commit"] = True
-            session.info["_rob_rollback_only"] = False
-            token = self._ambient_session.set(session)
-
-            try:
-                yield session
-            except Exception:
-                await AsyncSession.rollback(session)
-                raise
-            else:
-                if session.info.get("_rob_rollback_only"):
-                    await AsyncSession.rollback(session)
-                    raise RuntimeError(
-                        "An inner database operation rolled back the atomic transaction."
-                    )
-
-                session.info["_rob_defer_commit"] = False
-                await AsyncSession.commit(session)
-            finally:
-                self._ambient_session.reset(token)
-                session.info.pop("_rob_defer_commit", None)
-                session.info.pop("_rob_rollback_only", None)
 
     async def close(self) -> None:
         await self.engine.dispose()

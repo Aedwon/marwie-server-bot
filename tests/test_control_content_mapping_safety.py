@@ -164,7 +164,7 @@ async def test_announcement_modified_payload_cannot_redirect_to_another_text_cha
     guild.channels = {101: mapped, 999: tampered}
     worker = executor({ResourceKey.ANNOUNCEMENTS: 101})
 
-    with pytest.raises(ActionRejected, match="mapping|Mappings|destination"):
+    with pytest.raises(ActionRejected, match=r"mapping|Mappings|destination"):
         await send_announcement(worker, guild, announcement_payload(999))
 
     assert mapped.sent == []
@@ -179,7 +179,7 @@ async def test_announcement_mapping_change_after_action_construction_fails_close
     guild.channels = {101: reviewed, 102: current}
     worker = executor({ResourceKey.ANNOUNCEMENTS: 102})
 
-    with pytest.raises(ActionRejected, match="mapping|Mappings|destination"):
+    with pytest.raises(ActionRejected, match=r"mapping|Mappings|destination"):
         await send_announcement(worker, guild, announcement_payload(101))
 
     assert reviewed.sent == []
@@ -226,7 +226,7 @@ async def test_live_modified_payload_cannot_redirect_to_another_text_channel() -
     guild.channels = {201: mapped, 999: tampered}
     worker = executor({ResourceKey.LIVE_ANNOUNCEMENTS: 201})
 
-    with pytest.raises(ActionRejected, match="mapping|Mappings|destination"):
+    with pytest.raises(ActionRejected, match=r"mapping|Mappings|destination"):
         await post_live(worker, guild, live_payload(999))
 
     assert mapped.sent == []
@@ -241,7 +241,7 @@ async def test_live_mapping_change_after_action_construction_fails_closed() -> N
     guild.channels = {201: reviewed, 202: current}
     worker = executor({ResourceKey.LIVE_ANNOUNCEMENTS: 202})
 
-    with pytest.raises(ActionRejected, match="mapping|Mappings|destination"):
+    with pytest.raises(ActionRejected, match=r"mapping|Mappings|destination"):
         await post_live(worker, guild, live_payload(201))
 
     assert reviewed.sent == []
@@ -276,7 +276,7 @@ async def test_live_cannot_substitute_an_arbitrary_ping_role() -> None:
         }
     )
 
-    with pytest.raises(ActionRejected, match="mapping|Mappings|role"):
+    with pytest.raises(ActionRejected, match=r"mapping|Mappings|role"):
         await post_live(worker, guild, live_payload(201, ping_role_id=999))
 
     assert channel.sent == []
@@ -297,7 +297,7 @@ async def test_live_role_mapping_change_after_confirmation_fails_closed() -> Non
         }
     )
 
-    with pytest.raises(ActionRejected, match="mapping|Mappings|role"):
+    with pytest.raises(ActionRejected, match=r"mapping|Mappings|role"):
         await post_live(worker, guild, live_payload(201, ping_role_id=301))
 
     assert channel.sent == []

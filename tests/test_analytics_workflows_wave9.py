@@ -5,10 +5,14 @@ from datetime import UTC, datetime, timedelta
 from marwie_bot.db.base import Base
 from marwie_bot.db.models import (
     AnonymousQuestion,
+    Guild,
     ModerationCase,
     QuizAnswer,
+    QuizQuestion,
+    QuizSession,
     ReputationEvent,
     Ticket,
+    TicketEvent,
 )
 from marwie_bot.db.session import Database
 from marwie_bot.features.analytics.service import AnalyticsService
@@ -31,6 +35,91 @@ async def test_weekly_analytics_uses_exact_utc_168_hour_window_and_only_v1_metri
 
     try:
         async with database.session() as session:
+            session.add_all([Guild(guild_id=1), Guild(guild_id=2)])
+            question = QuizQuestion(
+                guild_id=1,
+                category="general",
+                prompt="Test question?",
+                option_a="A",
+                option_b="B",
+                option_c="C",
+                option_d="D",
+                correct_index=0,
+            )
+            session.add(question)
+            await session.flush()
+            session.add_all(
+                [
+                    QuizSession(
+                        id=1000,
+                        guild_id=1,
+                        channel_id=400,
+                        question_id=question.id,
+                        status="closed",
+                        starts_at=start,
+                        closes_at=now,
+                    ),
+                    QuizSession(
+                        id=1001,
+                        guild_id=1,
+                        channel_id=400,
+                        question_id=question.id,
+                        status="closed",
+                        starts_at=start,
+                        closes_at=now,
+                    ),
+                    QuizSession(
+                        id=1002,
+                        guild_id=1,
+                        channel_id=400,
+                        question_id=question.id,
+                        status="closed",
+                        starts_at=start,
+                        closes_at=now,
+                    ),
+                ]
+            )
+            await session.flush()
+            t1 = Ticket(
+                guild_id=1,
+                channel_id=100,
+                opener_id=30,
+                type_key="general",
+                status="open",
+                created_at=start,
+            )
+            t2 = Ticket(
+                guild_id=1,
+                channel_id=101,
+                opener_id=31,
+                type_key="general",
+                status="open",
+                created_at=now,
+            )
+            t3 = Ticket(
+                guild_id=1,
+                channel_id=102,
+                opener_id=32,
+                type_key="general",
+                status="closed",
+                created_at=just_before_start,
+                closed_by=40,
+                close_reason="done",
+                closed_at=just_before_end,
+            )
+            t4 = Ticket(
+                guild_id=1,
+                channel_id=103,
+                opener_id=33,
+                type_key="general",
+                status="closed",
+                created_at=just_before_start,
+                closed_by=40,
+                close_reason="done",
+                closed_at=now,
+            )
+            session.add_all([t1, t2, t3, t4])
+            await session.flush()
             session.add_all(
                 [
                     ModerationCase(
@@ -73,43 +162,53 @@ async def test_weekly_analytics_uses_exact_utc_168_hour_window_and_only_v1_metri
                         reason="other guild",
                         created_at=start,
                     ),
-                    Ticket(
+                    TicketEvent(
+                        ticket_id=t1.id,
                         guild_id=1,
-                        channel_id=100,
-                        opener_id=30,
-                        type_key="general",
-                        status="open",
+                        actor_id=30,
+                        event="opened",
+                        detail="general",
                         created_at=start,
                     ),
-                    Ticket(
+                    TicketEvent(
+                        ticket_id=t2.id,
                         guild_id=1,
-                        channel_id=101,
-                        opener_id=31,
-                        type_key="general",
-                        status="open",
+                        actor_id=31,
+                        event="opened",
+                        detail="general",
                         created_at=now,
                     ),
-                    Ticket(
+                    TicketEvent(
+                        ticket_id=t3.id,
                         guild_id=1,
-                        channel_id=102,
-                        opener_id=32,
-                        type_key="general",
-                        status="closed",
+                        actor_id=32,
+                        event="opened",
+                        detail="general",
                         created_at=just_before_start,
-                        closed_by=40,
-                        close_reason="done",
-                        closed_at=just_before_end,
                     ),
-                    Ticket(
+                    TicketEvent(
+                        ticket_id=t3.id,
                         guild_id=1,
-                        channel_id=103,
-                        opener_id=33,
-                        type_key="general",
-                        status="closed",
+                        actor_id=40,
+                        event="closed",
+                        detail="done",
+                        created_at=just_before_end,
+                    ),
+                    TicketEvent(
+                        ticket_id=t4.id,
+                        guild_id=1,
+                        actor_id=33,
+                        event="opened",
+                        detail="general",
                         created_at=just_before_start,
-                        closed_by=40,
-                        close_reason="done",
-                        closed_at=now,
+                    ),
+                    TicketEvent(
+                        ticket_id=t4.id,
+                        guild_id=1,
+                        actor_id=40,
+                        event="closed",
+                        detail="done",
+                        created_at=now,
                     ),
                     QuizAnswer(
                         session_id=1000,

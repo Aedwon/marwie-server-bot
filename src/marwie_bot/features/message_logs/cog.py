@@ -6,12 +6,8 @@ import discord
 from discord.ext import commands
 
 from marwie_bot.config.resources import FeatureName, ResourceKey
-from marwie_bot.db.session import Database
-from marwie_bot.features.configuration.repository import (
-    SQLAlchemyFeatureConfigRepository,
-    SQLAlchemyResourceRepository,
-)
 from marwie_bot.features.configuration.service import FeatureConfigService, ResourceService
+from marwie_bot.runtime import require_runtime
 
 logger = logging.getLogger(__name__)
 
@@ -116,9 +112,5 @@ class MessageLogsCog(commands.Cog):
 
 
 async def setup(bot: commands.Bot) -> None:
-    database = getattr(bot, "database", None)
-    if not isinstance(database, Database):
-        raise RuntimeError("Database is not initialized before loading MessageLogsCog")
-    resources = ResourceService(SQLAlchemyResourceRepository(database))
-    features = FeatureConfigService(SQLAlchemyFeatureConfigRepository(database))
-    await bot.add_cog(MessageLogsCog(bot, resources, features))
+    runtime = require_runtime(bot, "MessageLogsCog")
+    await bot.add_cog(MessageLogsCog(bot, runtime.resources, runtime.features))

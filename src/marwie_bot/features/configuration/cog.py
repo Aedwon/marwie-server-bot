@@ -9,7 +9,9 @@ from discord import app_commands
 from discord.ext import commands
 
 from marwie_bot.config.resources import FeatureName, ResourceKey, ResourceType
-from marwie_bot.db.session import Database
+from marwie_bot.features.analytics.cog import refresh_voice_eligibility
+from marwie_bot.features.analytics.telemetry_collector import TelemetryCollector
+from marwie_bot.features.analytics.telemetry_filter import ListenerEligibilityCache
 from marwie_bot.features.configuration.provisioning import (
     AutoSetupPlan,
     AutoSetupService,
@@ -17,17 +19,21 @@ from marwie_bot.features.configuration.provisioning import (
     DiscoveryAction,
     ProvisionResult,
 )
-from marwie_bot.features.configuration.repository import (
-    SQLAlchemyFeatureConfigRepository,
-    SQLAlchemyResourceRepository,
+from marwie_bot.features.configuration.render import (
+    ResourceStatusItem,
+    render_setup_status_pages,
 )
 from marwie_bot.features.configuration.role_panel import (
     LiveNotificationRoleView,
     upsert_role_panel,
 )
+from marwie_bot.features.configuration.schemas import AnalyticsFeatureConfig
 from marwie_bot.features.configuration.service import FeatureConfigService, ResourceService
+from marwie_bot.runtime import require_runtime
+from marwie_bot.shared.authorization import require_member_permissions
 from marwie_bot.shared.confirmations import confirmation_detail
-from marwie_bot.shared.errors import build_failure_message
+from marwie_bot.shared.errors import PermissionDeniedError, build_failure_message
+from marwie_bot.shared.formatting import PaginatedEmbedView
 
 logger = logging.getLogger(__name__)
 
@@ -171,6 +177,8 @@ class AutoSetupMutationView(discord.ui.View):
         plan: AutoSetupPlan,
         connected_results: list[ProvisionResult],
         role_panel_callback: RolePanelCallback,
+        telemetry_filter: ListenerEligibilityCache | None = None,
+        telemetry_collector: TelemetryCollector | None = None,
     ) -> None:
         super().__init__(timeout=60)
         self.invoker_id = invoker_id
@@ -179,6 +187,8 @@ class AutoSetupMutationView(discord.ui.View):
         self.plan = plan
         self.connected_results = connected_results
         self.role_panel_callback = role_panel_callback
+        self.telemetry_filter = telemetry_filter
+        self.telemetry_collector = telemetry_collector
         self.message: discord.WebhookMessage | None = None
         self.completed = False
 
@@ -209,12 +219,39 @@ class AutoSetupMutationView(discord.ui.View):
             )
             return
 
+        live_member: discord.Member | None
+        try:
+            if callable(getattr(guild, "fetch_member", None)):
+                live_member = await guild.fetch_member(interaction.user.id)
+            else:
+                live_member = guild.get_member(interaction.user.id)
+        except discord.HTTPException:
+            live_member = None
+
+        try:
+            if live_member is None:
+                raise PermissionDeniedError(
+                    "Administrator permission is required to approve changes."
+                )
+            require_member_permissions(live_member, "administrator")
+        except PermissionDeniedError as error:
+            await interaction.response.send_message(str(error), ephemeral=True)
+            return
+
+        if self.completed:
+            await interaction.response.send_message(
+                "This setup plan has already been decided.", ephemeral=True
+            )
+            return
         self.completed = True
         await interaction.response.defer(ephemeral=True, thinking=True)
         completion = "Approved `/setup auto` changes."
         try:
             mutation_results = await self.provisioner.apply_mutations(
                 guild, interaction.user.id, self.plan
+            )
+            await refresh_voice_eligibility(
+                self.telemetry_filter, self.telemetry_collector, guild.id, guild
             )
             role_channel = None
             if _role_panel_should_refresh(self.plan):
@@ -300,12 +337,21 @@ class ConfigurationCog(commands.Cog):
         features: FeatureConfigService,
         provisioner: AutoSetupService,
         role_view: LiveNotificationRoleView,
+        telemetry_filter: ListenerEligibilityCache | None = None,
+        telemetry_collector: TelemetryCollector | None = None,
     ) -> None:
         self.bot = bot
         self.resources = resources
         self.features = features
         self.provisioner = provisioner
         self.role_view = role_view
+        self.telemetry_filter = telemetry_filter
+        self.telemetry_collector = telemetry_collector
+
+    async def _refresh_voice_eligibility(self, guild_id: int, guild: discord.Guild | None) -> None:
+        await refresh_voice_eligibility(
+            self.telemetry_filter, self.telemetry_collector, guild_id, guild
+        )
 
     async def _set_resource(
         self,
@@ -328,6 +374,7 @@ class ConfigurationCog(commands.Cog):
         except ValueError as error:
             await interaction.response.send_message(str(error), ephemeral=True)
             return
+        await self._refresh_voice_eligibility(guild.id, guild)
         await interaction.response.send_message(
             f"Set `{record.key.value}` to {display}.", ephemeral=True
         )
@@ -383,6 +430,7 @@ class ConfigurationCog(commands.Cog):
         connected_results = await self.provisioner.connect_existing(
             guild, interaction.user.id, plan
         )
+        await self._refresh_voice_eligibility(guild.id, guild)
         mutation_lines = _mutation_lines(plan)
         if mutation_lines:
             view = AutoSetupMutationView(
@@ -392,6 +440,8 @@ class ConfigurationCog(commands.Cog):
                 plan=plan,
                 connected_results=connected_results,
                 role_panel_callback=self._post_role_panel,
+                telemetry_filter=self.telemetry_filter,
+                telemetry_collector=self.telemetry_collector,
             )
             message = await interaction.followup.send(
                 embed=_build_discovery_embed(plan),
@@ -507,6 +557,7 @@ class ConfigurationCog(commands.Cog):
             )
             return
         record = await self.features.set_enabled(interaction.guild_id, feature, enabled)
+        await self._refresh_voice_eligibility(interaction.guild_id, interaction.guild)
         state = "enabled" if record.enabled else "disabled"
         await interaction.response.send_message(
             f"`{record.feature.value}` is now {state}.", ephemeral=True
@@ -538,9 +589,94 @@ class ConfigurationCog(commands.Cog):
             FeatureName.MESSAGE_LOGS,
             {"ignored_channel_ids": sorted(ignored_ids)},
         )
+        await self._refresh_voice_eligibility(interaction.guild_id, interaction.guild)
         state = "ignored" if ignored else "included"
         await interaction.response.send_message(
             f"{channel.mention} is now {state} by message logging.", ephemeral=True
+        )
+
+    @setup_group.command(
+        name="telemetry",
+        description="Configure opt-in passive guild message and voice telemetry.",
+    )
+    @app_commands.checks.has_permissions(administrator=True)
+    @app_commands.choices(
+        mode=[
+            app_commands.Choice(name="explicit", value="explicit"),
+            app_commands.Choice(name="public_non_sensitive", value="public_non_sensitive"),
+        ]
+    )
+    async def set_telemetry(
+        self,
+        interaction: discord.Interaction,
+        enabled: bool,
+        mode: app_commands.Choice[str] | None = None,
+        add_channel: discord.TextChannel | discord.VoiceChannel | None = None,
+        remove_channel: discord.TextChannel | discord.VoiceChannel | None = None,
+    ) -> None:
+        guild_id = interaction.guild_id
+        if guild_id is None:
+            await interaction.response.send_message(
+                "This command only works in a server.", ephemeral=True
+            )
+            return
+        if (
+            add_channel is not None
+            and remove_channel is not None
+            and add_channel.id == remove_channel.id
+        ):
+            await interaction.response.send_message(
+                "Cannot add and remove the same channel in a single command.", ephemeral=True
+            )
+            return
+
+        current = await self.features.get(guild_id, FeatureName.ANALYTICS)
+        try:
+            current_config = AnalyticsFeatureConfig.from_config(current.config)
+        except ValueError as error:
+            logger.warning(
+                "Invalid analytics configuration for guild %s during /setup telemetry; using defaults: %s",
+                guild_id,
+                error,
+            )
+            current_config = AnalyticsFeatureConfig()
+
+        patch: dict[str, object] = {"passive_enabled": enabled}
+        if mode is not None:
+            patch["allowlist_mode"] = mode.value
+
+        if add_channel is not None or remove_channel is not None:
+            allowed_ids = list(current_config.allowed_channel_ids)
+            if add_channel is not None and add_channel.id not in allowed_ids:
+                allowed_ids.append(add_channel.id)
+            if remove_channel is not None:
+                allowed_ids = [cid for cid in allowed_ids if cid != remove_channel.id]
+            patch["allowed_channel_ids"] = allowed_ids
+
+        merged_raw = current_config.to_dict()
+        merged_raw.update(patch)
+        try:
+            validated_config = AnalyticsFeatureConfig.from_config(merged_raw)
+        except ValueError as error:
+            await interaction.response.send_message(str(error), ephemeral=True)
+            return
+
+        await self.features.update_config(guild_id, FeatureName.ANALYTICS, patch)
+        await self._refresh_voice_eligibility(guild_id, interaction.guild)
+
+        state = "enabled" if validated_config.passive_enabled else "disabled"
+        channel_count = len(validated_config.allowed_channel_ids)
+        channel_word = "channel" if channel_count == 1 else "channels"
+        feature_note = (
+            " Note: the `analytics` feature flag is currently disabled (`/setup feature`)."
+            if not current.enabled
+            else ""
+        )
+        await interaction.response.send_message(
+            f"Passive telemetry is now **{state}** (`mode={validated_config.allowlist_mode}`, "
+            f"{channel_count} allowlisted {channel_word}). Private channels/threads and sensitive "
+            f"log, ticket, and anonymous channels are always excluded.{feature_note}",
+            ephemeral=True,
         )
 
     @setup_group.command(
@@ -554,35 +690,64 @@ class ConfigurationCog(commands.Cog):
                 "This command only works in a server.", ephemeral=True
             )
             return
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True, thinking=True)
+
         records = await self.resources.list_for_guild(guild.id)
-        lines: list[str] = []
+        feature_records = await self.features.list_for_guild(guild.id)
+
+        resource_items: list[ResourceStatusItem] = []
         for record in records:
             if record.resource_type == ResourceType.ROLE:
                 role = guild.get_role(record.discord_id)
-                value = role.mention if role is not None else f"`{record.discord_id}` (stale)"
+                resource_items.append(
+                    ResourceStatusItem(
+                        key=record.key,
+                        label=role.mention if role is not None else f"`{record.discord_id}`",
+                        stale=role is None,
+                    )
+                )
             elif record.resource_type == ResourceType.FORUM_TAG:
-                value = f"tag `{record.discord_id}`"
+                resource_items.append(
+                    ResourceStatusItem(
+                        key=record.key,
+                        label=f"tag `{record.discord_id}`",
+                        stale=False,
+                    )
+                )
             else:
                 channel = guild.get_channel(record.discord_id)
-                value = channel.mention if channel is not None else f"`{record.discord_id}` (stale)"
-            lines.append(f"`{record.key.value}`: {value}")
-        if not lines:
-            lines.append("No Discord resources configured yet.")
-        embed = discord.Embed(
-            title="Bot setup",
-            description="\n".join(lines),
-            color=discord.Color.blurple(),
+                resource_items.append(
+                    ResourceStatusItem(
+                        key=record.key,
+                        label=channel.mention if channel is not None else f"`{record.discord_id}`",
+                        stale=channel is None,
+                    )
+                )
+
+        pages = render_setup_status_pages(resource_items, feature_records)
+        view = PaginatedEmbedView(invoker_id=interaction.user.id, pages=pages)
+        message = await interaction.followup.send(
+            embed=view.current_embed,
+            view=view,
+            ephemeral=True,
+            wait=True,
         )
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        view.message = message
 
 
 async def setup(bot: commands.Bot) -> None:
-    database = getattr(bot, "database", None)
-    if not isinstance(database, Database):
-        raise RuntimeError("Database is not initialized before loading ConfigurationCog")
-    resources = ResourceService(SQLAlchemyResourceRepository(database))
-    features = FeatureConfigService(SQLAlchemyFeatureConfigRepository(database))
-    provisioner = AutoSetupService(resources)
-    role_view = LiveNotificationRoleView(resources)
+    runtime = require_runtime(bot, "ConfigurationCog")
+    role_view = LiveNotificationRoleView(runtime.resources)
     bot.add_view(role_view)
-    await bot.add_cog(ConfigurationCog(bot, resources, features, provisioner, role_view))
+    await bot.add_cog(
+        ConfigurationCog(
+            bot,
+            runtime.resources,
+            runtime.features,
+            runtime.provisioner,
+            role_view,
+            telemetry_filter=runtime.telemetry_filter,
+            telemetry_collector=runtime.telemetry_collector,
+        )
+    )
