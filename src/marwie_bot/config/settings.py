@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
-from pydantic import SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -25,6 +26,11 @@ class Settings(BaseSettings):
     enable_message_content: bool = False
     enable_background_tasks: bool = True
     cutover_read_only: bool = False
+    message_log_cache_dir: Path = Path("./data/message_log_cache")
+    message_log_cache_max_bytes: int = Field(default=100 * 1024 * 1024, ge=1)
+    message_log_max_attachment_bytes: int = Field(default=7_864_320, ge=1)
+    message_log_cache_ttl_hours: int = Field(default=24, ge=1)
+    message_log_cache_max_messages: int = Field(default=5000, ge=1)
     control_wake_webhook_id: int | None = None
     control_worker_mode: Literal["webhook", "always_on"] = "webhook"
     mar_wie_user_id: int = 703986808962285621

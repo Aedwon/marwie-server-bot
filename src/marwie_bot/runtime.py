@@ -23,6 +23,7 @@ from marwie_bot.features.configuration.repository import (
 )
 from marwie_bot.features.configuration.service import FeatureConfigService, ResourceService
 from marwie_bot.features.control_plane.repository import SQLAlchemyControlRepository
+from marwie_bot.features.message_logs.cache import MessageLogCache
 from marwie_bot.features.moderation.repository import SQLAlchemyModerationRepository
 from marwie_bot.features.moderation.service import ModerationService
 from marwie_bot.features.quizzes.repository import SQLAlchemyQuizRepository
@@ -58,6 +59,7 @@ class BotRuntime:
     telemetry_filter: ListenerEligibilityCache
     telemetry_collector: TelemetryCollector
     control: SQLAlchemyControlRepository
+    message_log_cache: MessageLogCache
     ticket_panel_opener: TicketCallback | None = None
 
     @classmethod
@@ -102,6 +104,15 @@ class BotRuntime:
             telemetry_filter=telemetry_filter,
             telemetry_collector=telemetry_collector,
             control=SQLAlchemyControlRepository(database),
+            message_log_cache=MessageLogCache(
+                settings.message_log_cache_dir,
+                max_total_bytes=settings.message_log_cache_max_bytes,
+                max_attachment_bytes=settings.message_log_max_attachment_bytes,
+                ttl_hours=settings.message_log_cache_ttl_hours,
+                max_messages=settings.message_log_cache_max_messages,
+                read_only=settings.cutover_read_only,
+                clock=clock,
+            ),
         )
 
 

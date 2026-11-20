@@ -21,6 +21,7 @@ async def _make_ready_bot(tmp_path: Path, name: str = "runtime.db") -> MarwieBot
     settings = Settings(
         _env_file=None,  # type: ignore[call-arg]
         database_url=database_url,
+        message_log_cache_dir=tmp_path / "message_log_cache",
         sync_commands=False,
         enable_background_tasks=False,
         cutover_read_only=False,
@@ -74,6 +75,10 @@ async def test_setup_hook_initializes_shared_runtime_across_all_extensions(
         analytics_cog = cast(Any, bot.get_cog("AnalyticsCog"))
         moderation_cog = cast(Any, bot.get_cog("ModerationCog"))
         trap_cog = cast(Any, bot.get_cog("CompromisedAccountTrapCog"))
+
+        message_logs_cog = cast(Any, bot.get_cog("MessageLogsCog"))
+        assert message_logs_cog is not None
+        assert message_logs_cog.cache is runtime.message_log_cache
 
         assert ai_cog is not None
         assert control_cog is not None

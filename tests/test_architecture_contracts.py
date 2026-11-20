@@ -138,9 +138,10 @@ def test_no_sqlalchemy_imports_in_cogs_views_or_renderers() -> None:
     )
 
 
-async def test_all_slash_commands_documented_in_commands_manual() -> None:
+async def test_all_slash_commands_documented_in_commands_manual(tmp_path: Path) -> None:
     settings = Settings(
         database_url="sqlite+aiosqlite:///:memory:",
+        message_log_cache_dir=tmp_path / "message_log_cache",
         sync_commands=False,
         enable_background_tasks=False,
         cutover_read_only=False,
