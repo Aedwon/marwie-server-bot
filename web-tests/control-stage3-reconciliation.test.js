@@ -4,7 +4,7 @@ import fs from 'node:fs';
 
 const read = path => fs.readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
 
-test('Stage 3 app registers every canonical domain module and stylesheet', () => {
+test('Stage 3 app registers every canonical domain module without dynamic stylesheet injection', () => {
   const app = read('docs-site/control-app.js');
   for (const token of [
     'registerCommunityPages',
@@ -13,11 +13,6 @@ test('Stage 3 app registers every canonical domain module and stylesheet', () =>
     'registerAnalyticsPage',
     'registerMappingPages',
     'workflowPageMarkup',
-    '/control-community.css?v=1',
-    '/control-content.css?v=2',
-    '/control-utilities.css?v=1',
-    '/control-analytics-workflows.css?v=1',
-    '/control-mappings.css?v=1',
   ]) assert.match(app, new RegExp(token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
 });
 

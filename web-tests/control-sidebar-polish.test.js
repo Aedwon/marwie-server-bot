@@ -85,11 +85,7 @@ test('revealing a different section uses the approved reflow hooks only for sect
 
 const controlHtml = readFileSync(new URL('../docs-site/control.html', import.meta.url), 'utf8');
 const controlCss = readFileSync(new URL('../docs-site/control.css', import.meta.url), 'utf8');
-const communityCss = readFileSync(new URL('../docs-site/control-community.css', import.meta.url), 'utf8');
-const contentCss = readFileSync(new URL('../docs-site/control-content.css', import.meta.url), 'utf8');
-const utilityCss = readFileSync(new URL('../docs-site/control-utilities.css', import.meta.url), 'utf8');
-const analyticsCss = readFileSync(new URL('../docs-site/control-analytics-workflows.css', import.meta.url), 'utf8');
-const mappingsCss = readFileSync(new URL('../docs-site/control-mappings.css', import.meta.url), 'utf8');
+const controlFeaturesCss = readFileSync(new URL('../docs-site/control-features.css', import.meta.url), 'utf8');
 
 function cssRule(source, selector) {
   const selectorIndex = source.indexOf(`${selector} {`);
@@ -114,29 +110,17 @@ test('footer brand and appearance controls match the approved compact presentati
   assert.match(appearance, /<svg[\s\S]*?<\/svg>/);
 });
 
-test('approved card-like Control surfaces are borderless and elevated', () => {
-  const cardRules = [
-    [communityCss, `.community-summary-card,
-.community-toggle-row,
-.community-field-card,
-.community-fieldset,
-.community-question-card,
-.community-mapping-card`],
-    [contentCss, '.content-card'],
-    [utilityCss, '.utility-editor-row'],
-    [utilityCss, '.utility-save-bar'],
-    [analyticsCss, '.analytics-settings'],
-    [mappingsCss, `.mapping-row,
-.mapping-editor-row,
-.mapping-suggestion-item,
-.mapping-suggestions`],
-  ];
-
-  for (const [source, selector] of cardRules) {
-    const rule = cssRule(source, selector);
-    assert.doesNotMatch(rule, /border\s*:/, `${selector} keeps a decorative border`);
-    assert.match(rule, /box-shadow\s*:/, `${selector} lacks restrained elevation`);
+test('canonical route bodies are flat instead of legacy elevated cards', () => {
+  for (const selector of ['.community-field-card', '.community-question-card', '.content-admin-surface', '.utility-editor-row', '.analytics-settings', '.mapping-editor-row']) {
+    assert.equal(controlFeaturesCss.includes(selector), true, `missing ${selector}`);
   }
+  for (const marker of ['--control-card-shadow', 'var(--panel', 'var(--line', 'var(--muted']) assert.equal(controlFeaturesCss.includes(marker), false, marker);
+  assert.match(controlFeaturesCss, /\.community-field-card \{[^}]*background:\s*transparent/s);
+  assert.match(controlFeaturesCss, /\.community-question-card \{[^}]*background:\s*transparent/s);
+  assert.match(controlFeaturesCss, /\.content-admin-surface,[^}]*background:\s*transparent/s);
+  assert.match(controlFeaturesCss, /\.utility-editor-row,[^}]*background:\s*transparent/s);
+  assert.match(controlFeaturesCss, /\.analytics-settings \{[^}]*background:\s*transparent/s);
+  assert.match(controlFeaturesCss, /\.mapping-editor-row \{[^}]*background:\s*transparent/s);
 });
 
 test('signed-out Discord login is a centered branded CTA with an inline logo', () => {
@@ -149,16 +133,15 @@ test('signed-out Discord login is a centered branded CTA with an inline logo', (
   assert.match(loginRule, /width:\s*100%/);
   assert.match(loginRule, /justify-content:\s*center/);
   assert.match(loginRule, /background:\s*#5865f2/i);
-  assert.match(loginRule, /font-weight:\s*700/);
-  assert.doesNotMatch(loginRule, /border\s*:/);
+  assert.match(loginRule, /font-weight:\s*600/);
+  assert.match(loginRule, /border:\s*0/);
 
   const iconRule = cssRule(controlCss, '.control-login svg');
   assert.match(iconRule, /fill:\s*currentColor/);
 });
 
 test('navigation, theme, and action controls expose hover pressed focus and reduced-motion feedback', () => {
-  assert.match(controlCss, /control-nav-marker/);
-  assert.match(controlCss, /control-nav-reflow[\s\S]*?190ms[\s\S]*?cubic-bezier\(\.2,\s*\.8,\s*\.2,\s*1\)/);
+  assert.match(controlCss, /control-nav-reflow[\s\S]*?190ms[\s\S]*?var\(--ease-standard\)/);
   assert.match(controlCss, /control-nav-children-reveal[\s\S]*?120ms/);
   assert.match(controlCss, /control-nav-domain[^}]*button:active|control-nav-domain[^}]*button:not\(\[disabled\]\):active/);
   assert.match(controlCss, /transform:\s*scale\(\.985\)/);

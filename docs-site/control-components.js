@@ -142,7 +142,7 @@ export function pageMarkup(destination, { authenticated = false, activityState =
     ? `Operational guidance for ${escapeHtml(destination.label)}. Configuration remains with its owning Control destination or command.`
     : `Review the current Rob-bot state for ${escapeHtml(destination.label)}.`;
 
-  return `<section class="control-page-section" data-page-key="${escapeHtml(destination.path)}">
+  return `<section class="control-fallback-page" data-page-key="${escapeHtml(destination.path)}">
     <h1>${escapeHtml(destination.label)}</h1>
     <p class="control-page-intro">${intro}</p>
   </section>`;

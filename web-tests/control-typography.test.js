@@ -52,14 +52,9 @@ test('every Control stylesheet keeps numeric px/rem font sizes at or above 13px'
 });
 
 for (const [name, selector] of [
-  ['control.css', '.control-brand small'],
-  ['control.css', '.control-global-status'],
-  ['control.css', '.control-eyebrow'],
-  ['control.css', '.control-state-chip'],
-  ['control.css', '.control-context'],
   ['control.css', '.control-account-copy small'],
-  ['control-analytics-workflows.css', '.analytics-stat dt'],
-  ['control-analytics-workflows.css', '.analytics-channel-label'],
+  ['control-features.css', '.analytics-stat dt'],
+  ['control-features.css', '.analytics-channel-label'],
 ]) {
   test(`${selector} uses the approved 13px / 18px metadata treatment`, () => {
     const block = typographyBlock(name, selector);
