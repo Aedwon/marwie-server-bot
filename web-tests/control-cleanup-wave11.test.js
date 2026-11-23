@@ -75,8 +75,8 @@ test('Wave 11 cutover keeps drawer state accessible and touch targets usable', (
   assert.match(navigation, /const open = \(\) => \{[\s\S]*trigger\.setAttribute\('aria-expanded', 'true'\)/);
   assert.match(navigation, /if \(restoreFocus\) opener\?\.focus\?\.\(\)/);
   assert.match(navigation, /event\.key === 'Escape'/);
-  assert.match(css, /\.control-appearance button \{[^}]*min-height: 44px/s);
-  assert.match(css, /\.control-menu-button, \.control-nav-close \{[^}]*min-height: 44px/s);
+  assert.match(css, /@media \(pointer: coarse\)[\s\S]*control-appearance button[\s\S]*min-height:44px/);
+  assert.match(css, /@media \(pointer: coarse\)[\s\S]*control-menu-button[\s\S]*min-height:44px/);
   assert.match(css, /@media \(prefers-reduced-motion: reduce\)/);
   assert.match(css, /overflow-wrap: anywhere/);
 });

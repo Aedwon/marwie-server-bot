@@ -78,9 +78,9 @@ test('wide Control shell exposes floating left, flat center, and optional contex
   const html = readFileSync(new URL('../docs-site/control.html', import.meta.url), 'utf8');
   const css = readFileSync(new URL('../docs-site/control.css', import.meta.url), 'utf8');
   for (const id of ['controlNavDrawer', 'controlMain', 'controlContextDrawer', 'controlContext']) assert.equal(html.includes(`id=\"${id}\"`), true, id);
-  assert.match(css, /--control-left-width:\s*15rem/);
-  assert.match(css, /--control-right-width:\s*19rem/);
-  assert.match(css, /--control-edge-gap:\s*\.75rem/);
+  assert.match(css, /--control-left-width:\s*240px/);
+  assert.match(css, /--control-right-width:\s*304px/);
+  assert.match(css, /--control-edge-gap:\s*12px/);
   assert.match(css, /--radius-shell:\s*24px/);
   assert.equal(css.includes('@media (min-width: 1200px)'), true);
   assert.equal(css.includes('@media (max-width: 1199px)'), true);

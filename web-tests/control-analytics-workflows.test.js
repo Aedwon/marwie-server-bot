@@ -113,7 +113,7 @@ test('Analytics metric values use semantic definition-list associations without 
   assert.equal((markup.match(/<dd\b/g) || []).length, 7);
   assert.doesNotMatch(markup, /class="analytics-metric"/);
 
-  const styles = readFileSync(new URL('../docs-site/control-analytics-workflows.css', import.meta.url), 'utf8');
+  const styles = readFileSync(new URL('../docs-site/control.css', import.meta.url), 'utf8');
   assert.doesNotMatch(styles, /\.analytics-metric(?!s)\b/);
 });
 
@@ -218,7 +218,7 @@ test('all three Workflow pages are handbook-only semantic pages without redundan
 });
 
 test('Workflow pages use one consistent numbered operational timeline', () => {
-  const styles = readFileSync(new URL('../docs-site/control-analytics-workflows.css', import.meta.url), 'utf8');
+  const styles = readFileSync(new URL('../docs-site/control.css', import.meta.url), 'utf8');
   assert.match(styles, /\.workflow-timeline/);
   assert.match(styles, /\.workflow-stage-number/);
 

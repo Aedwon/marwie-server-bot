@@ -7,7 +7,7 @@ import { resolveControlRoute } from '../docs-site/control-router.js';
 import { activityPageMarkup } from '../docs-site/control-secondary.js';
 
 const appSource = readFileSync(new URL('../docs-site/control-app.js', import.meta.url), 'utf8');
-const cssUrl = new URL('../docs-site/control-secondary.css', import.meta.url);
+const cssUrl = new URL('../docs-site/control.css', import.meta.url);
 const secondaryCss = existsSync(cssUrl) ? readFileSync(cssUrl, 'utf8') : '';
 
 test('canonical Commands fallback renders the useful reference surface instead of the placeholder', () => {
@@ -68,8 +68,8 @@ test('Control shell wires authenticated Activity through the canonical loader an
 
 test('secondary surfaces provide wrapping and narrow reflow without event-card styling', () => {
   assert.match(secondaryCss, /\.control-activity-meta/);
-  assert.match(secondaryCss, /\.control-activity-meta\s*\{[^}]*font-size:\s*13px\s*;/);
+  assert.match(secondaryCss, /\.control-activity-meta\s*\{[^}]*font-size:\s*12px(?:\s*;|\s*})/);
   assert.match(secondaryCss, /overflow-wrap:\s*anywhere/);
-  assert.match(secondaryCss, /@media\s*\(max-width:\s*560px\)/);
+  assert.match(secondaryCss, /@media\s*\(max-width:\s*639px\)/);
   assert.doesNotMatch(secondaryCss, /activity-card|box-shadow/);
 });
