@@ -116,7 +116,7 @@ class Ticket(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     guild_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
-    channel_id: Mapped[int] = mapped_column(BigInteger, nullable=False, unique=True)
+    channel_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, unique=True)
     opener_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
     type_key: Mapped[str] = mapped_column(String(50), nullable=False)
     status: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
@@ -127,6 +127,19 @@ class Ticket(Base):
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    header_message_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    support_role_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    operation_marker: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    pending_action: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    pending_phase: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    pending_actor: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    pending_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    subject: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    notification_status: Mapped[str | None] = mapped_column(String(24), nullable=True)
 
 
 class TicketEvent(Base):
@@ -146,6 +159,58 @@ class TicketEvent(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
+
+
+class TicketActiveSlot(Base):
+    __tablename__ = "ticket_active_slots"
+
+    guild_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    opener_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    ticket_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("tickets.id"), nullable=True)
+
+
+class TicketGuildState(Base):
+    __tablename__ = "ticket_guild_state"
+
+    guild_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    panel_channel_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    panel_message_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    panel_marker: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    panel_pending: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    approved_role_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    approved_log_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    approved_category_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    protected_log_ids: Mapped[list[int] | None] = mapped_column(JSON, nullable=True)
+
+
+class TicketExport(Base):
+    __tablename__ = "ticket_exports"
+    __table_args__ = (
+        UniqueConstraint("closure_event_id", "attempt", name="uq_ticket_exports_closure_attempt"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    ticket_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("tickets.id"), nullable=False, index=True
+    )
+    guild_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    closure_event_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("ticket_events.id"), nullable=True
+    )
+    attempt: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    marker: Mapped[str] = mapped_column(String(64), nullable=False)
+    destination_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    capture_boundary: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    message_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    part_refs: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON, nullable=True)
+    coverage: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    error: Mapped[str | None] = mapped_column(String(100), nullable=True)
 
 
 class TemporaryVoiceChannel(Base):

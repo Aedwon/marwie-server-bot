@@ -60,10 +60,7 @@ def test_quiz_lifecycle_actions_stay_database_transactional() -> None:
     page_save = _text("src/marwie_bot/features/control_plane/page_save_executor.py")
     for token in ("UPDATE_QUIZ_QUESTION", "SET_QUIZ_QUESTION_ENABLED"):
         assert token in page_save.split("_DB_ONLY_ACTIONS", 1)[1].split(")", 1)[0]
-    assert (
-        "async with self.executor.control.database.unit_of_work(immediate=True) as session:"
-        in page_save
-    )
+    assert "self.executor.control.database.unit_of_work(immediate=True) as session" in page_save
 
 
 def test_commands_only_actions_are_not_owned_by_stage3_feature_pages() -> None:

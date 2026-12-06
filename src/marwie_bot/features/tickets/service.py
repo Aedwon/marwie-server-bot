@@ -1,15 +1,17 @@
 from __future__ import annotations
 
+import asyncio
 import re
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
 _TICKET_KEY = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
-_ACTIVE = {"open", "claimed"}
+_ACTIVE = {"provisioning", "open", "claimed"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,7 +27,7 @@ class TicketTypeRecord:
 class TicketRecord:
     id: int
     guild_id: int
-    channel_id: int
+    channel_id: int | None
     opener_id: int
     type_key: str
     status: str
@@ -34,6 +36,55 @@ class TicketRecord:
     close_reason: str | None
     created_at: datetime
     closed_at: datetime | None
+    version: int = 0
+    header_message_id: int | None = None
+    support_role_id: int | None = None
+    operation_marker: str | None = None
+    pending_action: str | None = None
+    pending_phase: str | None = None
+    pending_actor: int | None = None
+    pending_reason: str | None = None
+    subject: str | None = None
+    description: str | None = None
+    notification_status: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TicketReservation:
+    created: bool
+    ticket: TicketRecord | None
+    conflict: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class TicketExportRecord:
+    id: int
+    ticket_id: int
+    guild_id: int
+    closure_event_id: int | None
+    attempt: int
+    status: str
+    marker: str
+    destination_id: int | None
+    capture_boundary: int | None
+    message_count: int | None
+    part_refs: tuple[dict[str, Any], ...]
+    coverage: str | None
+    error: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class TicketGuildRecord:
+    guild_id: int
+    version: int
+    panel_channel_id: int | None
+    panel_message_id: int | None
+    panel_marker: str | None
+    panel_pending: bool
+    approved_role_id: int | None
+    approved_log_id: int | None
+    approved_category_id: int | None
+    protected_log_ids: tuple[int, ...]
 
 
 class TicketRepository(Protocol):
@@ -77,6 +128,10 @@ class TicketRepository(Protocol):
 class TicketService:
     def __init__(self, repository: TicketRepository) -> None:
         self.repository = repository
+        self._guild_locks: dict[int, asyncio.Lock] = {}
+
+    def guild_lock(self, guild_id: int) -> asyncio.Lock:
+        return self._guild_locks.setdefault(guild_id, asyncio.Lock())
 
     async def list_types(
         self, guild_id: int, *, enabled_only: bool = True, session: AsyncSession | None = None
@@ -105,18 +160,22 @@ class TicketService:
             raise ValueError("Ticket type label is required.")
         if not normalized_description:
             raise ValueError("Ticket type description is required.")
-        return await self.repository.upsert_type(
-            guild_id,
-            normalized_key,
-            normalized_label[:80],
-            normalized_description[:200],
-            session=session,
-        )
+        async with self.guild_lock(guild_id) if session is None else nullcontext():
+            return await self.repository.upsert_type(
+                guild_id,
+                normalized_key,
+                normalized_label[:80],
+                normalized_description[:200],
+                session=session,
+            )
 
     async def disable_type(
         self, guild_id: int, key: str, *, session: AsyncSession | None = None
     ) -> bool:
-        return await self.repository.disable_type(guild_id, key.strip().lower(), session=session)
+        async with self.guild_lock(guild_id) if session is None else nullcontext():
+            return await self.repository.disable_type(
+                guild_id, key.strip().lower(), session=session
+            )
 
     async def active_for_user(self, guild_id: int, opener_id: int) -> TicketRecord | None:
         ticket = await self.repository.find_active_for_user(guild_id, opener_id)

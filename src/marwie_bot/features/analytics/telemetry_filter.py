@@ -4,7 +4,7 @@ import asyncio
 import inspect
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from marwie_bot.config.resources import RESOURCE_TYPES, FeatureName, ResourceKey, ResourceType
@@ -131,8 +131,10 @@ class ListenerEligibilityCache:
         *,
         ttl_seconds: float = 15.0,
         clock: Callable[[], float] = time.monotonic,
+        protected_channels: Callable[[int], Awaitable[frozenset[int]]] | None = None,
     ) -> None:
         self._resources = resources
+        self._protected_channels = protected_channels
         self._features = features
         self._ttl_seconds = max(0.0, float(ttl_seconds))
         self._clock = clock
@@ -206,6 +208,8 @@ class ListenerEligibilityCache:
         message_logs_record = features.get(FeatureName.MESSAGE_LOGS)
 
         sensitive_channels: set[int] = set()
+        if self._protected_channels is not None:
+            sensitive_channels.update(await self._protected_channels(guild_id))
         sensitive_categories: set[int] = set()
         for record in records:
             if record.key not in SENSITIVE_RESOURCE_KEYS:

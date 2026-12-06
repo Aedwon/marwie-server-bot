@@ -26,6 +26,7 @@ from marwie_bot.features.analytics.telemetry_filter import (
 from marwie_bot.features.analytics.telemetry_repository import SQLAlchemyTelemetryRepository
 from marwie_bot.features.analytics.views import AnalyticsExplorerView
 from marwie_bot.features.configuration.service import FeatureConfigService, ResourceService
+from marwie_bot.features.tickets.permissions import is_ticket_topic
 from marwie_bot.runtime import require_runtime
 from marwie_bot.shared.errors import DomainValidationError
 
@@ -210,6 +211,10 @@ class AnalyticsCog(commands.Cog):
         channel: Any,
         snapshot: GuildEligibilitySnapshot,
     ) -> bool:
+        if is_ticket_topic(getattr(channel, "topic", None)):
+            return False
+        if is_ticket_topic(getattr(getattr(channel, "parent", None), "topic", None)):
+            return False
         channel_id = getattr(channel, "id", None)
         if not isinstance(channel_id, int):
             return False

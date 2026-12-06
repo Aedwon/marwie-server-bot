@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 
+import discord
 from discord.ext import commands
 
 from marwie_bot.config.settings import Settings
@@ -48,6 +49,7 @@ class BotRuntime:
     job_state: SQLAlchemyJobStateRepository
     ai_sources: SQLAlchemyAIUpdatesRepository
     provisioner: AutoSetupService
+    ticket_repository: SQLAlchemyTicketRepository
     tickets: TicketService
     reputation: ReputationService
     reputation_role_sync: ReputationRoleSyncService
@@ -61,6 +63,7 @@ class BotRuntime:
     control: SQLAlchemyControlRepository
     message_log_cache: MessageLogCache
     ticket_panel_opener: TicketCallback | None = None
+    ticket_panel_refresh: Callable[[discord.Guild], Awaitable[dict[str, int]]] | None = None
 
     @classmethod
     def create(
@@ -70,12 +73,20 @@ class BotRuntime:
         *,
         clock: Callable[[], datetime] = utc_now,
     ) -> BotRuntime:
-        resources = ResourceService(SQLAlchemyResourceRepository(database))
-        features = FeatureConfigService(SQLAlchemyFeatureConfigRepository(database))
+        ticket_repository = SQLAlchemyTicketRepository(database)
+        tickets = TicketService(ticket_repository)
+        resources = ResourceService(
+            SQLAlchemyResourceRepository(database), ticket_lock=tickets.guild_lock
+        )
+        features = FeatureConfigService(
+            SQLAlchemyFeatureConfigRepository(database), ticket_lock=tickets.guild_lock
+        )
         job_state = SQLAlchemyJobStateRepository(database)
         quiz_repository = SQLAlchemyQuizRepository(database)
         telemetry_repo = SQLAlchemyTelemetryRepository(database)
-        telemetry_filter = ListenerEligibilityCache(resources, features)
+        telemetry_filter = ListenerEligibilityCache(
+            resources, features, protected_channels=ticket_repository.protected_channel_ids
+        )
         telemetry_collector = TelemetryCollector(
             telemetry_repo,
             job_state,
@@ -90,7 +101,8 @@ class BotRuntime:
             job_state=job_state,
             ai_sources=SQLAlchemyAIUpdatesRepository(database),
             provisioner=AutoSetupService(resources),
-            tickets=TicketService(SQLAlchemyTicketRepository(database)),
+            ticket_repository=ticket_repository,
+            tickets=tickets,
             reputation=ReputationService(SQLAlchemyReputationRepository(database)),
             reputation_role_sync=ReputationRoleSyncService(resources, features),
             quiz_repository=quiz_repository,

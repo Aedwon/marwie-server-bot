@@ -9,6 +9,7 @@ class ResourceKey(StrEnum):
     TICKET_PANEL = "ticket_panel"
     TICKET_CATEGORY = "ticket_category"
     TICKET_LOGS = "ticket_logs"
+    TICKET_SUPPORT_ROLE = "ticket_support_role"
     CREATE_WORKSPACE_VOICE = "create_workspace_voice"
     TEMP_VOICE_CATEGORY = "temp_voice_category"
     COWORKING_LOUNGE = "coworking_lounge"
@@ -63,6 +64,7 @@ RESOURCE_TYPES: dict[ResourceKey, ResourceType] = {
     ResourceKey.TICKET_PANEL: ResourceType.CHANNEL,
     ResourceKey.TICKET_CATEGORY: ResourceType.CATEGORY,
     ResourceKey.TICKET_LOGS: ResourceType.CHANNEL,
+    ResourceKey.TICKET_SUPPORT_ROLE: ResourceType.ROLE,
     ResourceKey.CREATE_WORKSPACE_VOICE: ResourceType.CHANNEL,
     ResourceKey.TEMP_VOICE_CATEGORY: ResourceType.CATEGORY,
     ResourceKey.COWORKING_LOUNGE: ResourceType.CHANNEL,

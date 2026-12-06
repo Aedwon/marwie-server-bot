@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any, cast
 
 import discord
@@ -34,8 +34,9 @@ from marwie_bot.features.live_announcements.service import LiveAnnouncementServi
 from marwie_bot.features.quizzes.service import QuizService
 from marwie_bot.features.reputation.role_sync import ReputationRoleSyncService
 from marwie_bot.features.reputation.service import ReputationService
+from marwie_bot.features.tickets.permissions import TicketAccessError
 from marwie_bot.features.tickets.service import TicketService
-from marwie_bot.features.tickets.views import TicketCallback, TicketPanelView
+from marwie_bot.features.tickets.views import TicketCallback
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +89,10 @@ class ControlActionExecutor:
         role_sync: ReputationRoleSyncService | None = None,
         job_state: JobStateRepository | None = None,
         ticket_panel_opener_getter: Callable[[], TicketCallback | None] | None = None,
+        ticket_panel_refresh_getter: Callable[
+            [], Callable[[discord.Guild], Awaitable[dict[str, int]]] | None
+        ]
+        | None = None,
     ) -> None:
         self.bot = bot
         self.settings = settings
@@ -102,6 +107,7 @@ class ControlActionExecutor:
         self.role_sync = role_sync or ReputationRoleSyncService(resources, features)
         self.job_state = job_state
         self.ticket_panel_opener_getter = ticket_panel_opener_getter
+        self.ticket_panel_refresh_getter = ticket_panel_refresh_getter
 
     async def execute(
         self,
@@ -111,6 +117,8 @@ class ControlActionExecutor:
         actor: discord.Member | None = None,
         session: AsyncSession | None = None,
     ) -> dict[str, Any]:
+        if getattr(self.settings, "cutover_read_only", False):
+            raise ActionRejected("Rob-bot is in read-only maintenance.")
         if guild is None:
             guild = self.bot.get_guild(action.guild_id)
         if guild is None:
@@ -125,6 +133,8 @@ class ControlActionExecutor:
                 return await self._set_resource(guild, actor, payload, session=session)
             case ControlActionType.CLEAR_RESOURCE:
                 key = ResourceKey(str(payload["key"]))
+                if key is ResourceKey.TICKET_SUPPORT_ROLE:
+                    raise ActionRejected("Configure the support role in Discord.")
                 changed = await self.resources.clear(guild.id, key, session=session)
                 return {"key": key.value, "cleared": changed}
             case ControlActionType.APPLY_AUTO_SETUP:
@@ -274,15 +284,12 @@ class ControlActionExecutor:
         raise ActionRejected("That control action is not supported by this Rob-bot version.")
 
     async def _actor(self, guild: discord.Guild, actor_id: int) -> discord.Member:
-        member = guild.get_member(actor_id)
-        if member is None:
-            try:
-                member = await guild.fetch_member(actor_id)
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException) as error:
-                raise ActionRejected(
-                    "Your Discord membership could not be verified. Sign in again and retry."
-                ) from error
-        return member
+        try:
+            return await guild.fetch_member(actor_id)
+        except discord.HTTPException as error:
+            raise ActionRejected(
+                "Your Discord membership could not be verified. Sign in again and retry."
+            ) from error
 
     @staticmethod
     def _require_actor_permission(member: discord.Member, action_type: ControlActionType) -> None:
@@ -304,6 +311,8 @@ class ControlActionExecutor:
         session: AsyncSession | None = None,
     ) -> dict[str, Any]:
         key = ResourceKey(str(payload["key"]))
+        if key is ResourceKey.TICKET_SUPPORT_ROLE:
+            raise ActionRejected("Configure the support role in Discord.")
         discord_id = int(payload["discord_id"])
         resource = _discord_resource(guild, key, discord_id)
         if not _resource_matches_key(key, resource):
@@ -419,23 +428,13 @@ class ControlActionExecutor:
         }
 
     async def _refresh_ticket_panel(self, guild: discord.Guild) -> dict[str, Any]:
-        resource = await self.resources.get(guild.id, ResourceKey.TICKET_PANEL)
-        channel = guild.get_channel(resource.discord_id) if resource is not None else None
-        if not isinstance(channel, discord.TextChannel):
-            raise ActionRejected("Configure the ticket panel channel first.")
-        types = await self.tickets.list_types(guild.id)
-        if not types:
-            raise ActionRejected("Add at least one ticket type before posting the ticket panel.")
-        embed = discord.Embed(
-            title="Support tickets",
-            description=(
-                "Open a private ticket and choose the topic that best matches what you need."
-            ),
-            color=discord.Color.blurple(),
-        )
-        opener = self.ticket_panel_opener_getter() if self.ticket_panel_opener_getter else None
-        message = await channel.send(embed=embed, view=TicketPanelView(on_open=opener))
-        return {"channel_id": channel.id, "message_id": message.id}
+        refresh = self.ticket_panel_refresh_getter() if self.ticket_panel_refresh_getter else None
+        if refresh is None:
+            raise ActionRejected("Ticket panel operations are unavailable.")
+        try:
+            return await refresh(guild)
+        except TicketAccessError as error:
+            raise ActionRejected(str(error)) from error
 
     async def _adjust_reputation(
         self, guild: discord.Guild, actor: discord.Member, payload: dict[str, Any]

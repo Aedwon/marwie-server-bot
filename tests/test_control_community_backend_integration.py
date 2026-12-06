@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -148,7 +149,11 @@ class _FakeBot:
         self.member = SimpleNamespace(
             guild_permissions=SimpleNamespace(administrator=True, manage_guild=True)
         )
-        self.guild = SimpleNamespace(id=1, get_member=lambda _member_id: self.member)
+        self.guild = SimpleNamespace(
+            id=1,
+            get_member=lambda _member_id: self.member,
+            fetch_member=AsyncMock(return_value=self.member),
+        )
 
     def get_guild(self, guild_id: int) -> object | None:
         return self.guild if guild_id == 1 else None

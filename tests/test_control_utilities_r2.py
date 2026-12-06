@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 from marwie_bot.config.resources import ResourceKey
 from marwie_bot.features.control_plane import executor as executor_module
@@ -171,6 +172,7 @@ async def test_notification_page_save_re_resolves_mapping_after_preflight(monkey
         get_channel=lambda channel_id: channels.get(channel_id),
         get_role=lambda role_id: role if role_id == ROLE_ID else None,
         get_member=lambda member_id: actor if member_id == ACTOR_ID else None,
+        fetch_member=AsyncMock(return_value=actor),
     )
 
     resources = _Resources(channel_a.id)
@@ -253,6 +255,7 @@ def _notification_fixture(
         get_channel=lambda channel_id: channels.get(channel_id),
         get_role=lambda role_id: role if role_id == ROLE_ID else None,
         get_member=lambda member_id: actor if member_id == ACTOR_ID else None,
+        fetch_member=AsyncMock(return_value=actor),
     )
     resources = _Resources(int(channel_a.id))
     control = _Control()

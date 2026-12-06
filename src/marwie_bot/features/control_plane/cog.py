@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
+from collections.abc import Callable
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any, Protocol, cast
 
@@ -77,6 +78,7 @@ class ControlPlaneCog(commands.Cog):
         analytics: AnalyticsService | None = None,
         telemetry_filter: ListenerEligibilityCache | None = None,
         telemetry_collector: TelemetryCollector | None = None,
+        ticket_lock: Callable[[int], asyncio.Lock] | None = None,
     ) -> None:
         self.bot = bot
         self.settings = settings
@@ -86,7 +88,9 @@ class ControlPlaneCog(commands.Cog):
         self.analytics = analytics or AnalyticsService(repository.database)
         self.telemetry_filter = telemetry_filter
         self.telemetry_collector = telemetry_collector
-        self.page_saves = PageSaveExecutor(bot=bot, executor=executor, snapshots=snapshots)
+        self.page_saves = PageSaveExecutor(
+            bot=bot, executor=executor, snapshots=snapshots, ticket_lock=ticket_lock
+        )
         self.worker_id = f"rob-bot:{_worker_version()}"
         self._drain_lock = asyncio.Lock()
         self._startup_lock = asyncio.Lock()
@@ -367,6 +371,7 @@ async def setup(bot: commands.Bot) -> None:
         role_sync=runtime.reputation_role_sync,
         job_state=runtime.job_state,
         ticket_panel_opener_getter=lambda: runtime.ticket_panel_opener,
+        ticket_panel_refresh_getter=lambda: runtime.ticket_panel_refresh,
     )
     snapshots = GuildSnapshotBuilder(
         resources=runtime.resources,
@@ -388,5 +393,6 @@ async def setup(bot: commands.Bot) -> None:
             analytics=runtime.analytics,
             telemetry_filter=runtime.telemetry_filter,
             telemetry_collector=runtime.telemetry_collector,
+            ticket_lock=runtime.tickets.guild_lock,
         )
     )

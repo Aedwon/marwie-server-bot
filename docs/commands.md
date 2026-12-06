@@ -567,7 +567,7 @@ This is read-only. It currently remains available even if the `moderation` featu
 
 **Permission:** Administrator.
 
-**What happens:** Creates a new ticket type, or updates and re-enables the existing ticket type with the same normalized key. Ticket types are what members choose after pressing **Open ticket** on the ticket panel.
+**What happens:** Creates a new ticket type, or updates and re-enables the existing ticket type with the same normalized key. Ticket types are the topics in the persistent ticket selector. At most 25 may be enabled.
 
 | Parameter | Required | Accepted input | Meaning |
 | --- | --- | --- | --- |
@@ -627,7 +627,7 @@ Disabled ticket types are not included in this command's output.
 
 **Permission:** Administrator.
 
-**What happens:** Resolves the configured `ticket_panel` text channel, verifies that at least one enabled ticket type exists, then posts a Support tickets embed with a persistent **Open ticket** button.
+**What happens:** Resolves the configured `ticket_panel` text channel, verifies that at least one enabled ticket type exists, then creates or refreshes one canonical Support tickets embed.
 
 **Parameters:** None.
 
@@ -636,22 +636,44 @@ Disabled ticket types are not included in this command's output.
 - `ticket_panel` must point to an existing text channel.
 - At least one ticket type must be enabled.
 
-**Current implementation detail:** each invocation sends a new ticket-panel message. It does not search for and edit an older panel message.
+**Panel identity:** refreshes the canonical stored message. Existing unadopted panels or unresolved publication attempts require administrator repair. The panel shows configured topics only when intake and reviewed permissions are ready.
 
 **Example usage:**
 
 `/ticket-panel post`
 
+## `/ticket repair`
+
+**Syntax:** `/ticket repair [action] [ticket] [message]`
+
+**Who can use it:** Administrator, after confirmation.
+
+| Parameter | Required | Accepted value |
+| --- | --- | --- |
+| `action` | yes | `review-access`, `adopt-panel`, `adopt-header`, `retry`, or `release-creation`. |
+| `ticket` | for header adoption or creation release; optional for retry | Positive decimal ticket ID. |
+| `message` | for panel/header adoption | Positive decimal Discord message ID. |
+
+Review access after configuring the dedicated support role, category and private log. Adopt only the exact bot-authored panel or ticket header in its expected channel. Retry without IDs reconciles the panel; retry with a ticket ID reconciles pending ticket work. Before a confirmed retry, inspect the channel history and retire duplicate messages manually. If the full marker search finds no panel or header, the confirmed administrator retry may republish it. Automatic recovery does not repeat uncertain publications. Only the stored canonical message accepts controls; a repeated opening header does not ping staff again. No repair deletes channels or messages.
+
+Example: `/ticket repair action:review-access`.
+
 ### Related ticket controls
 
-The panel and ticket buttons are Discord component interactions, not slash commands, so they do not use the slash-command Approve/Decline wrapper.
+The panel and ticket buttons are Discord component interactions, not slash commands.
 
-- **Open ticket:** shows an ephemeral selector containing up to 25 enabled ticket types for 120 seconds.
-- A member may have only one active `open` or `claimed` ticket at a time.
-- Choosing a type creates a private `ticket-<username>` text channel under the configured `ticket_category`, grants the opener access, records the ticket, and posts persistent ticket controls.
-- **Claim:** requires Manage Channels or Moderate Members and records the staff member who claimed it.
-- **Close:** requires Manage Channels or Moderate Members. The optional close reason is at most 1000 characters. Blank reasons become `Closed by staff.`. Closing hides the channel from the opener, prefixes its name with `closed-`, records the closure, and attempts to send a transcript of up to 500 messages to the configured `ticket_logs` channel. The close reply reports whether Discord accepted the transcript.
-- **Reopen:** requires Manage Channels or Moderate Members. It restores the opener's access and removes the `closed-` prefix when possible. Reopening is blocked while the opener has another active ticket.
+### Ticket V2 operation and cleanup
+
+1. Set a dedicated, non-default support role with `/setup role key:ticket_support_role role:<role>`. Configure the ticket category, panel, and a separate restricted ticket-log channel using the existing setup commands. Never use the general message log for ticket transcripts. Rob-bot needs Manage Channels, Manage Roles, View Channel, Read Message History, Send Messages, Embed Links and Attach Files where required. It also needs permission to mention the selected support role and to set every explicit allow/deny overwrite (including restrictions on threads, invites, webhooks, and permission management).
+2. Run `/ticket repair action:review-access` as an administrator after inspecting existing ticket and log permissions. Fix unrelated view grants manually; do not move historical transcripts to a public channel. Repeat the review after changing the role, category or log destination. Resolve pending ticket operations and transcript deliveries before replacing these resources. If a change interrupts pending work, restore the former mapping and permissions before retrying. If the original role or destination is gone, keep the ticket and all transcript evidence, pause intake if needed, handle support manually in a private channel, and request owner-authorized targeted maintenance. Do not bypass the stored reservation or mark an unverified export delivered.
+3. Add or enable at most 25 ticket types. Run `/ticket-panel post` to publish or refresh the single panel. To adopt an existing bot-authored panel, use `/ticket repair action:adopt-panel message:<message-id>`. Retire obsolete panel messages manually. Pause intake with `/setup feature feature:tickets enabled:false`.
+4. Members select a topic and enter a subject (1–100 characters) and description (1–1,000 characters). The bot permits one active or reserved ticket per member. All configured support staff and server administrators can access ticket content. Use another confidential contact if this access is unsuitable.
+5. The configured support role or an administrator may claim, close, reopen or retry transcripts through the canonical header. Claim is first-wins, not exclusive ownership. Closing requires an optional reason of up to 1,000 characters (default: Closed by staff.). The bot confirms restricted opener access before recording closure. Missing intake or transcript configuration does not prevent staff from closing a ticket with a reviewed role and verified channel permissions. Discord administrator/owner access cannot be removed by channel overwrites. Reopen restores the ordinary opener's access only if the member still belongs to the server, has no competing ticket, and no transcript operation remains unresolved.
+6. Enable Message Content intent in Discord and the bot configuration for complete retrievable text coverage. Forwarded snapshots are not exported; they mark coverage incomplete and must be preserved manually. Closing records a pending export and, if background tasks are enabled, starts delivery after replying. Otherwise use Retry transcript explicitly. A closed channel stays intact; the bot never automatically deletes, archives, or renames it.
+7. Before manually deleting a channel, require a verified delivered transcript with complete retrievable-history coverage. Compare it against current history and regenerate it if staff added or edited messages. Save required attachment bytes separately; the transcript contains attachment metadata and expiring URLs, not preserved files. Check related threads and any other evidence. Keep the source if preservation is incomplete.
+8. On uncertainty, use the ticket/export reference. `/ticket repair action:retry ticket:<ticket-id>` reconciles safe pending work; omit the ticket ID to repair the panel. `/ticket repair action:adopt-header ticket:<ticket-id> message:<message-id>` adopts a verified bot-authored header in its ticket channel. Ticket/message IDs are positive decimal strings. Review-access takes neither ID; adopt-panel takes only message; adopt-header takes both; retry takes an optional ticket and no message. Release-creation takes a ticket ID and no message ID. Use `/ticket repair action:release-creation ticket:<ticket-id>` only after inspecting Discord and confirming the interrupted creation left no channel (including renamed channels). The bot rechecks the complete guild channel list for the expected name and marker, refuses any match or lookup failure, and records the administrator's action. Only a reserved creation that has not attempted a Discord channel request may be released. A request with an uncertain outcome stays reserved even when the channel list is empty. If no matching channel can be reconciled, preserve the reservation and contact the owner for targeted maintenance. It never deletes evidence or releases an attached reservation. Resolve duplicate or ambiguous Discord effects manually before retrying.
+
+The Control API remains compatible; the separate website may still display V1 instructions. No website changes are included.
 
 ---
 

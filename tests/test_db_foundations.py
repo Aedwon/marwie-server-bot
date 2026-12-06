@@ -993,12 +993,13 @@ async def test_stage6_downgrade_reupgrade_preserves_quiz_answers(tmp_path: Path)
 
     normalized = [(*row[:-1], f"{row[-1]}.000000") for row in original]
     for action, target, revision in (
-        ("upgrade", "head", "20261119_0011"),
+        ("upgrade", "head", "20261206_0012"),
+        ("downgrade", "20261119_0011", "20261119_0011"),
         ("downgrade", "20261119_0010", "20261119_0010"),
         ("downgrade", "20261119_0009", "20261119_0009"),
         ("downgrade", "20261119_0008", "20261119_0008"),
         ("downgrade", "20260909_0007", "20260909_0007"),
-        ("upgrade", "head", "20261119_0011"),
+        ("upgrade", "head", "20261206_0012"),
     ):
         await _run_alembic(url, action, target)
         with closing(sqlite3.connect(db_path)) as conn:
@@ -1139,7 +1140,7 @@ async def test_stage6_multi_guild_upgrade_and_analytics_parity(tmp_path: Path) -
 
     await _run_alembic(url, "upgrade", "head")
     with closing(sqlite3.connect(db_path)) as conn:
-        _assert_stage6_revision(conn, "20261119_0011")
+        _assert_stage6_revision(conn, "20261206_0012")
         assert conn.execute("SELECT guild_id FROM guilds ORDER BY guild_id").fetchall() == [
             (101,),
             (102,),

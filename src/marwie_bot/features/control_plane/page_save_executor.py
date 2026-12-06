@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
+from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import replace
 from typing import Any, cast
 
@@ -65,10 +67,12 @@ class PageSaveExecutor:
         bot: Any,
         executor: ControlActionExecutor,
         snapshots: GuildSnapshotBuilder,
+        ticket_lock: Callable[[int], asyncio.Lock] | None = None,
     ) -> None:
         self.bot = bot
         self.executor = executor
         self.snapshots = snapshots
+        self._ticket_lock = ticket_lock
         self._guild_locks: dict[int, asyncio.Lock] = {}
 
     @staticmethod
@@ -256,9 +260,37 @@ class PageSaveExecutor:
             else:
                 external_indices.append(index)
 
+        ticket_indices = [
+            index
+            for index in database_indices
+            if ControlActionType(str(changes[index]["action_type"]))
+            in (ControlActionType.UPSERT_TICKET_TYPE, ControlActionType.DISABLE_TICKET_TYPE)
+        ]
+        ticket_keys = [
+            str(changes[index]["payload"]["key"]).strip().lower() for index in ticket_indices
+        ]
+        if len(set(ticket_keys)) == len(ticket_keys):
+            ordered = iter(
+                sorted(
+                    ticket_indices,
+                    key=lambda index: (
+                        ControlActionType(str(changes[index]["action_type"]))
+                        != ControlActionType.DISABLE_TICKET_TYPE
+                    ),
+                )
+            )
+            database_indices = [
+                next(ordered) if index in ticket_indices else index for index in database_indices
+            ]
+
         if database_indices:
             try:
-                async with self.executor.control.database.unit_of_work(immediate=True) as session:
+                async with (
+                    self._ticket_lock(action.guild_id)
+                    if self._ticket_lock is not None
+                    else nullcontext(),
+                    self.executor.control.database.unit_of_work(immediate=True) as session,
+                ):
                     current_revision = page_revision(
                         await self.snapshots.build(guild, session=session), page_key
                     )

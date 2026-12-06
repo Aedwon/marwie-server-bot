@@ -14,7 +14,7 @@ from marwie_bot.shared.errors import UserFacingCommandError, build_failure_messa
 
 def test_auto_setup_blueprint_covers_every_non_manual_resource() -> None:
     configured_keys = {item.key for item in AUTO_SETUP_RESOURCES}
-    manual_only_keys = {ResourceKey.COMPROMISED_ACCOUNT_TRAP}
+    manual_only_keys = {ResourceKey.TICKET_SUPPORT_ROLE, ResourceKey.COMPROMISED_ACCOUNT_TRAP}
 
     assert configured_keys == set(ResourceKey) - manual_only_keys
     assert not configured_keys & manual_only_keys

@@ -524,6 +524,7 @@ async def test_ticket_reopen_survives_in_event_based_analytics(tmp_path: Path) -
         created = await ticket_repo.create(
             guild_id=1, channel_id=8801, opener_id=501, type_key="support"
         )
+        assert created.channel_id is not None
         closed = await ticket_repo.set_state(
             channel_id=created.channel_id, status="closed", actor_id=601, detail="resolved"
         )

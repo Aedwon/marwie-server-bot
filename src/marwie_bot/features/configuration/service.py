@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -97,8 +98,25 @@ class FeatureConfigRepository(Protocol):
 
 
 class ResourceService:
-    def __init__(self, repository: ResourceRepository) -> None:
+    def __init__(
+        self,
+        repository: ResourceRepository,
+        *,
+        ticket_lock: Callable[[int], asyncio.Lock] | None = None,
+    ) -> None:
         self.repository = repository
+        self._ticket_lock = ticket_lock
+
+    def _guard(
+        self, guild_id: int, key: ResourceKey, session: AsyncSession | None
+    ) -> asyncio.Lock | nullcontext[None]:
+        if (
+            self._ticket_lock is not None
+            and session is None
+            and (key.value.startswith("ticket_") or key is ResourceKey.MESSAGE_LOG)
+        ):
+            return self._ticket_lock(guild_id)
+        return nullcontext()
 
     async def get(self, guild_id: int, key: ResourceKey) -> GuildResourceRecord | None:
         return await self.repository.get(guild_id, key)
@@ -120,17 +138,20 @@ class ResourceService:
         *,
         session: AsyncSession | None = None,
     ) -> GuildResourceRecord:
+        if key is ResourceKey.TICKET_SUPPORT_ROLE and discord_id == guild_id:
+            raise ValueError("The ticket support role cannot be @everyone.")
         expected = RESOURCE_TYPES[key]
         if expected != resource_type:
             raise ValueError(f"{key.value} expects a {expected.value} resource")
-        return await self.repository.set(
-            guild_id=guild_id,
-            key=key,
-            resource_type=resource_type,
-            discord_id=discord_id,
-            updated_by=updated_by,
-            session=session,
-        )
+        async with self._guard(guild_id, key, session):
+            return await self.repository.set(
+                guild_id=guild_id,
+                key=key,
+                resource_type=resource_type,
+                discord_id=discord_id,
+                updated_by=updated_by,
+                session=session,
+            )
 
     async def set_channel(
         self,
@@ -144,13 +165,27 @@ class ResourceService:
     async def clear(
         self, guild_id: int, key: ResourceKey, *, session: AsyncSession | None = None
     ) -> bool:
-        return await self.repository.clear(guild_id, key, session=session)
+        async with self._guard(guild_id, key, session):
+            return await self.repository.clear(guild_id, key, session=session)
 
 
 class FeatureConfigService:
-    def __init__(self, repository: FeatureConfigRepository) -> None:
+    def __init__(
+        self,
+        repository: FeatureConfigRepository,
+        *,
+        ticket_lock: Callable[[int], asyncio.Lock] | None = None,
+    ) -> None:
         self.repository = repository
+        self._ticket_lock = ticket_lock
         self._load_tasks: dict[int, asyncio.Task[list[FeatureConfigRecord]]] = {}
+
+    def _guard(
+        self, guild_id: int, feature: FeatureName, session: AsyncSession | None
+    ) -> asyncio.Lock | nullcontext[None]:
+        if self._ticket_lock is not None and session is None and feature is FeatureName.TICKETS:
+            return self._ticket_lock(guild_id)
+        return nullcontext()
 
     async def _persisted_for_guild(self, guild_id: int) -> list[FeatureConfigRecord]:
         task = self._load_tasks.get(guild_id)
@@ -216,9 +251,10 @@ class FeatureConfigService:
         *,
         session: AsyncSession | None = None,
     ) -> FeatureConfigRecord:
-        record = await self.repository.set_enabled(guild_id, feature, enabled, session=session)
-        self._load_tasks.pop(guild_id, None)
-        return record
+        async with self._guard(guild_id, feature, session):
+            record = await self.repository.set_enabled(guild_id, feature, enabled, session=session)
+            self._load_tasks.pop(guild_id, None)
+            return record
 
     async def update_config(
         self,
@@ -228,6 +264,7 @@ class FeatureConfigService:
         *,
         session: AsyncSession | None = None,
     ) -> FeatureConfigRecord:
-        record = await self.repository.patch_config(guild_id, feature, values, session=session)
-        self._load_tasks.pop(guild_id, None)
-        return record
+        async with self._guard(guild_id, feature, session):
+            record = await self.repository.patch_config(guild_id, feature, values, session=session)
+            self._load_tasks.pop(guild_id, None)
+            return record

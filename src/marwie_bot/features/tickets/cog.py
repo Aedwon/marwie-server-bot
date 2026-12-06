@@ -1,25 +1,29 @@
 from __future__ import annotations
 
 import asyncio
-import io
 import logging
-import re
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
-from marwie_bot.config.resources import FeatureName, ResourceKey
 from marwie_bot.features.configuration.service import FeatureConfigService, ResourceService
-from marwie_bot.features.tickets.service import TicketRecord, TicketService
-from marwie_bot.features.tickets.views import TicketControlsView, TicketPanelView, TicketTypeView
+from marwie_bot.features.tickets.operations import TicketOperations
+from marwie_bot.features.tickets.permissions import TicketAccessError, TicketPrivacy
+from marwie_bot.features.tickets.service import TicketService, TicketTypeRecord
+from marwie_bot.features.tickets.views import (
+    StaffCloseModal,
+    StaffContinueView,
+    TicketContinueView,
+    TicketControlsView,
+    TicketIntakeModal,
+    TicketPanelView,
+    TicketPersistentPanel,
+    TicketStaffView,
+)
 from marwie_bot.runtime import require_runtime
 
 logger = logging.getLogger(__name__)
-
-
-def _base_ticket_channel_name(name: str, ticket_id: int) -> str:
-    return re.sub(r"^(?:closed-)+", "", name) or f"ticket-{ticket_id}"
 
 
 class TicketsCog(commands.Cog):
@@ -36,18 +40,37 @@ class TicketsCog(commands.Cog):
         guild_only=True,
     )
 
+    ticket_group = app_commands.Group(
+        name="ticket",
+        description="Repair ticket state.",
+        default_permissions=discord.Permissions(administrator=True),
+        guild_only=True,
+    )
+
     def __init__(
         self,
         bot: commands.Bot,
         tickets: TicketService,
         resources: ResourceService,
         features: FeatureConfigService,
+        operations: TicketOperations | None = None,
     ) -> None:
         self.bot = bot
         self.tickets = tickets
         self.resources = resources
         self.features = features
-        self._user_locks: dict[tuple[int, int], asyncio.Lock] = {}
+        self.operations = operations
+        self._recovery_lock = asyncio.Lock()
+        self._export_tasks: dict[tuple[int, int], asyncio.Task[None]] = {}
+        self._read_only = bool(getattr(getattr(bot, "settings", None), "cutover_read_only", False))
+
+    async def _maintenance_blocked(self, interaction: discord.Interaction) -> bool:
+        if not self._read_only:
+            return False
+        await interaction.response.send_message(
+            "Rob-bot is in read-only maintenance.", ephemeral=True
+        )
+        return True
 
     @ticket_type_group.command(name="add", description="Add or update a ticket type.")
     @app_commands.checks.has_permissions(administrator=True)
@@ -58,6 +81,8 @@ class TicketsCog(commands.Cog):
         label: app_commands.Range[str, 1, 80],
         description: app_commands.Range[str, 1, 200],
     ) -> None:
+        if await self._maintenance_blocked(interaction):
+            return
         if interaction.guild_id is None:
             await interaction.response.send_message(
                 "This command only works in a server.", ephemeral=True
@@ -79,6 +104,8 @@ class TicketsCog(commands.Cog):
     async def ticket_type_disable(
         self, interaction: discord.Interaction, key: app_commands.Range[str, 1, 32]
     ) -> None:
+        if await self._maintenance_blocked(interaction):
+            return
         if interaction.guild_id is None:
             await interaction.response.send_message(
                 "This command only works in a server.", ephemeral=True
@@ -107,333 +134,460 @@ class TicketsCog(commands.Cog):
     )
     @app_commands.checks.has_permissions(administrator=True)
     async def post_panel(self, interaction: discord.Interaction) -> None:
+        if await self._maintenance_blocked(interaction):
+            return
         guild = interaction.guild
         if guild is None:
             await interaction.response.send_message(
                 "This command only works in a server.", ephemeral=True
             )
             return
-        resource = await self.resources.get(guild.id, ResourceKey.TICKET_PANEL)
-        channel = guild.get_channel(resource.discord_id) if resource else None
-        if not isinstance(channel, discord.TextChannel):
+        if self.operations is None:
             await interaction.response.send_message(
-                "Configure `ticket_panel` with `/setup text-channel` first.", ephemeral=True
+                "Ticket operations are unavailable.", ephemeral=True
             )
             return
-        types = await self.tickets.list_types(guild.id)
-        if not types:
-            await interaction.response.send_message(
-                "Add at least one ticket type before posting the panel.", ephemeral=True
+        await interaction.response.defer(ephemeral=True)
+        try:
+            result = await self.operations.refresh_panel(guild)
+        except TicketAccessError as error:
+            await interaction.followup.send(str(error), ephemeral=True)
+        except discord.HTTPException:
+            await interaction.followup.send(
+                "Discord could not verify the panel. Use administrator repair.", ephemeral=True
             )
+        else:
+            await interaction.followup.send(
+                f"Ticket panel ready in <#{result['channel_id']}>.", ephemeral=True
+            )
+
+    @ticket_group.command(name="repair", description="Review or reconcile ticket state.")
+    @app_commands.checks.has_permissions(administrator=True)
+    @app_commands.choices(
+        action=[
+            app_commands.Choice(name="Review access", value="review-access"),
+            app_commands.Choice(name="Adopt panel", value="adopt-panel"),
+            app_commands.Choice(name="Adopt header", value="adopt-header"),
+            app_commands.Choice(name="Retry pending work", value="retry"),
+            app_commands.Choice(name="Release verified absent creation", value="release-creation"),
+        ]
+    )
+    async def ticket_repair(
+        self,
+        interaction: discord.Interaction,
+        action: str,
+        ticket: str | None = None,
+        message: str | None = None,
+    ) -> None:
+        if await self._maintenance_blocked(interaction):
             return
-        embed = discord.Embed(
-            title="Support tickets",
-            description="Open a private ticket and choose the topic that best matches what you need.",
-            color=discord.Color.blurple(),
+        guild = interaction.guild
+        ops = self.operations
+        if guild is None or ops is None:
+            await interaction.response.send_message("Ticket repair is unavailable.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            actor = await ops.privacy.member(guild, interaction.user.id)
+            if actor is None or not await ops.privacy.administrator(guild, actor):
+                raise TicketAccessError("Administrator permission is required.")
+            ticket_id = int(ticket) if ticket and ticket.isdecimal() else None
+            message_id = int(message) if message and message.isdecimal() else None
+            if (
+                ticket is not None and (ticket_id is None or ticket_id <= 0 or ticket_id >= 2**63)
+            ) or (
+                message is not None
+                and (message_id is None or message_id <= 0 or message_id >= 2**64)
+            ):
+                raise TicketAccessError("Use positive decimal ticket and message IDs.")
+            if action == "review-access" and ticket is None and message is None:
+                async with self.tickets.guild_lock(guild.id):
+                    await ops.privacy.review_access(guild)
+                reply = "Ticket access reviewed. Refresh the panel with /ticket-panel post."
+            elif action == "adopt-panel" and ticket is None and message_id is not None:
+                result = await ops.adopt_panel(guild, message_id)
+                reply = f"Adopted panel {result['message_id']}. Retire old panels manually."
+            elif action == "adopt-header" and ticket_id is not None and message_id is not None:
+                await ops.adopt_header(guild, ticket_id, message_id)
+                reply = f"Adopted header for ticket #{ticket_id}."
+            elif action == "release-creation" and message is None and ticket_id is not None:
+                await ops.release_creation(guild, ticket_id, interaction.user.id)
+                reply = f"Ticket #{ticket_id} reservation released. No matching channel was found."
+            elif action == "retry" and message is None and ticket_id is not None:
+                await ops.repair_ticket(guild, ticket_id, interaction.user.id)
+                reply = f"Ticket #{ticket_id} reconciled."
+                repaired = await ops.repo.get(guild.id, ticket_id)
+                if repaired is not None and repaired.status == "closed":
+                    exports = await ops.repo.exports_for_ticket(guild.id, ticket_id)
+                    if exports and exports[-1].status in (
+                        "pending",
+                        "capturing",
+                        "sending",
+                        "ambiguous",
+                    ):
+                        reply += " " + await ops.process_export(guild, ticket_id)
+            elif action == "retry" and message is None and ticket_id is None:
+                await ops.refresh_panel(guild, retry_missing=True)
+                reply = "Panel reconciled."
+            else:
+                raise TicketAccessError(
+                    "Invalid action or ID combination. Use review-access, adopt-panel, adopt-header, retry or release-creation."
+                )
+        except TicketAccessError as error:
+            reply = str(error)
+        except discord.HTTPException:
+            reply = "Discord could not verify this operation. No unverified state was reported as complete."
+        except Exception as error:
+            logger.error("Ticket repair failed in guild %s (%s)", guild.id, type(error).__name__)
+            reply = "Ticket repair could not be verified. Contact an administrator."
+        await interaction.followup.send(reply, ephemeral=True)
+
+    async def legacy_panel(self, interaction: discord.Interaction) -> None:
+        if await self._maintenance_blocked(interaction):
+            return
+        ops = self.operations
+        if ops is None or interaction.guild_id is None:
+            await self._disabled_control(interaction)
+            return
+        await interaction.response.defer(ephemeral=True)
+        state = await ops.repo.guild_state(interaction.guild_id)
+        if state and state.panel_channel_id and state.panel_message_id and not state.panel_pending:
+            text = f"Use the current support panel: https://discord.com/channels/{interaction.guild_id}/{state.panel_channel_id}/{state.panel_message_id}"
+        else:
+            text = "The ticket panel is unavailable. Contact server staff."
+        await interaction.followup.send(text, ephemeral=True)
+
+    async def select_topic(self, interaction: discord.Interaction, type_key: str) -> None:
+        ops = self.operations
+        if (
+            ops is None
+            or interaction.guild_id is None
+            or interaction.channel_id is None
+            or interaction.message is None
+        ):
+            await self._disabled_control(interaction)
+            return
+        if ops.read_only:
+            await self._disabled_control(interaction)
+            return
+        modal = TicketIntakeModal(
+            interaction.user.id,
+            interaction.guild_id,
+            interaction.channel_id,
+            interaction.message.id,
+            type_key,
+            self.submit_intake,
         )
-        await channel.send(embed=embed, view=TicketPanelView(on_open=self.show_ticket_types))
-        await interaction.response.send_message(
-            f"Ticket panel posted in {channel.mention}.", ephemeral=True
+        try:
+            await asyncio.wait_for(
+                ops.validate_selection(
+                    interaction.guild_id, interaction.channel_id, interaction.message.id, type_key
+                ),
+                timeout=0.5,
+            )
+        except TimeoutError:
+            await interaction.response.send_message(
+                "Continue to the ticket form.", view=TicketContinueView(modal), ephemeral=True
+            )
+        except TicketAccessError as error:
+            await interaction.response.send_message(str(error), ephemeral=True)
+        else:
+            await interaction.response.send_modal(modal)
+
+    async def submit_intake(
+        self,
+        interaction: discord.Interaction,
+        panel_channel_id: int,
+        panel_message_id: int,
+        type_key: str,
+        subject: str,
+        description: str,
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+        ops = self.operations
+        guild = interaction.guild
+        if ops is None or guild is None:
+            await interaction.followup.send("Ticket intake is unavailable.", ephemeral=True)
+            return
+        try:
+            reply = await ops.open_ticket(
+                guild,
+                interaction.user.id,
+                panel_channel_id,
+                panel_message_id,
+                type_key,
+                subject,
+                description,
+            )
+        except TicketAccessError as error:
+            reply = str(error)
+        except discord.HTTPException:
+            reply = "Discord could not verify ticket creation. Contact server staff."
+        except Exception as error:
+            logger.error(
+                "Ticket intake failed in guild %s" + " (%s)", guild.id, type(error).__name__
+            )
+            reply = "Ticket creation could not be verified. Contact server staff."
+        await interaction.followup.send(
+            reply, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
         )
 
-    async def show_ticket_types(self, interaction: discord.Interaction) -> None:
-        guild = interaction.guild
-        if guild is None:
-            await interaction.response.send_message(
-                "Tickets only work in a server.", ephemeral=True
-            )
+    async def staff_control(self, interaction: discord.Interaction, action: str) -> None:
+        await interaction.response.defer(ephemeral=True)
+        ops, guild, message, channel_id = (
+            self.operations,
+            interaction.guild,
+            interaction.message,
+            interaction.channel_id,
+        )
+        if ops is None or guild is None or channel_id is None or message is None:
+            await interaction.followup.send("Ticket controls are unavailable.", ephemeral=True)
             return
-        if not await self.features.is_enabled(guild.id, FeatureName.TICKETS):
-            await interaction.response.send_message("Tickets are disabled here.", ephemeral=True)
-            return
-        lock = self._user_locks.setdefault((guild.id, interaction.user.id), asyncio.Lock())
-        async with lock:
-            active_id = await self._active_channel_id(guild, interaction.user.id)
-            if active_id is not None:
-                await interaction.response.send_message(
-                    f"You already have an active ticket: <#{active_id}>", ephemeral=True
+        try:
+            if action == "close":
+                record = await ops.staff_record(guild, interaction.user.id, channel_id, message.id)
+                if record.status not in ("open", "claimed"):
+                    raise TicketAccessError("Only an active ticket can close.")
+                modal = StaffCloseModal(
+                    interaction.user.id,
+                    guild.id,
+                    channel_id,
+                    message.id,
+                    record.version,
+                    self.submit_close,
+                )
+                await interaction.followup.send(
+                    "Confirm the closure details.", view=StaffContinueView(modal), ephemeral=True
                 )
                 return
-        types = await self.tickets.list_types(guild.id)
-        if not types:
-            await interaction.response.send_message(
-                "No ticket types are available.", ephemeral=True
+            if action == "retry":
+                reply = await ops.retry_transcript(
+                    guild, interaction.user.id, channel_id, message.id
+                )
+            else:
+                reply = await ops.staff_action(
+                    guild, interaction.user.id, channel_id, message.id, action
+                )
+        except TicketAccessError as error:
+            reply = str(error)
+        except discord.HTTPException:
+            reply = "Discord could not verify this operation. Ask an administrator to repair it."
+        except Exception as error:
+            logger.error(
+                "Ticket staff action failed in guild %s" + " (%s)", guild.id, type(error).__name__
             )
+            reply = "Ticket operation could not be verified. Ask an administrator to repair it."
+        await interaction.followup.send(
+            reply, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+        )
+
+    async def submit_close(
+        self,
+        interaction: discord.Interaction,
+        channel_id: int,
+        header_id: int,
+        version: int,
+        reason: str,
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+        ops, guild = self.operations, interaction.guild
+        if ops is None or guild is None or interaction.channel_id != channel_id:
+            await interaction.followup.send("Ticket controls are unavailable.", ephemeral=True)
+            return
+        try:
+            reply = await ops.staff_action(
+                guild,
+                interaction.user.id,
+                channel_id,
+                header_id,
+                "close",
+                reason=reason,
+                version=version,
+            )
+        except TicketAccessError as error:
+            reply = str(error)
+        except discord.HTTPException:
+            reply = "Discord could not verify this closure. Ask an administrator to repair it."
+        except Exception as error:
+            logger.error(
+                "Ticket close failed in guild %s" + " (%s)", guild.id, type(error).__name__
+            )
+            reply = "Ticket closure could not be verified. Ask an administrator to repair it."
+        await interaction.followup.send(
+            reply, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+        )
+        if reply.startswith("Ticket closed.") and ops.background_enabled and not ops.read_only:
+            record = await ops.repo.get_by_channel(channel_id)
+            if record is not None and record.guild_id == guild.id and record.status == "closed":
+                self._queue_export(guild, record.id)
+
+    def _queue_export(self, guild: discord.Guild, ticket_id: int) -> None:
+        ops = self.operations
+        key = (guild.id, ticket_id)
+        if ops is None or ops.read_only or not ops.background_enabled or key in self._export_tasks:
+            return
+
+        async def worker() -> None:
+            try:
+                await ops.process_export(guild, ticket_id)
+            except (TicketAccessError, discord.HTTPException):
+                logger.warning("Ticket %s export needs repair in guild %s", ticket_id, guild.id)
+            except Exception as error:
+                logger.error(
+                    "Ticket %s export failed in guild %s" + " (%s)",
+                    ticket_id,
+                    guild.id,
+                    type(error).__name__,
+                )
+            finally:
+                self._export_tasks.pop(key, None)
+
+        self._export_tasks[key] = asyncio.create_task(worker())
+
+    async def cog_unload(self) -> None:
+        tasks = list(self._export_tasks.values())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _disabled_control(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_message(
+            "Ticket controls are temporarily unavailable.", ephemeral=True
+        )
+
+    async def _disabled_close(self, interaction: discord.Interaction, reason: str) -> None:
+        await self._disabled_control(interaction)
+
+    async def _recover(self) -> None:
+        ops = self.operations
+        if (
+            ops is None
+            or ops.read_only
+            or not ops.background_enabled
+            or self._recovery_lock.locked()
+        ):
+            return
+        async with self._recovery_lock:
+            for guild in self.bot.guilds:
+                try:
+                    await ops.recover_missing(guild)
+                    pending = [
+                        row
+                        for row in await ops.repo.list_tickets(guild.id)
+                        if row.status == "provisioning"
+                        or row.pending_action
+                        or row.pending_phase == "header_update"
+                    ][:50]
+                    for record in pending:
+                        try:
+                            await ops.repair_ticket(guild, record.id)
+                        except (TicketAccessError, discord.HTTPException):
+                            logger.warning(
+                                "Pending ticket %s needs repair in guild %s", record.id, guild.id
+                            )
+                    queued = 0
+                    for closed in [
+                        row
+                        for row in await ops.repo.list_tickets(guild.id)
+                        if row.status == "closed"
+                    ]:
+                        exports = await ops.repo.exports_for_ticket(guild.id, closed.id)
+                        if exports and exports[-1].status in (
+                            "pending",
+                            "capturing",
+                            "sending",
+                            "ambiguous",
+                        ):
+                            self._queue_export(guild, closed.id)
+                            queued += 1
+                            if queued >= 50:
+                                break
+                    state = await ops.repo.guild_state(guild.id)
+                    if state is not None and state.panel_pending:
+                        await ops.refresh_panel(guild)
+                except (TicketAccessError, discord.HTTPException):
+                    logger.warning("Ticket recovery requires repair in guild %s", guild.id)
+                except Exception as error:
+                    logger.error(
+                        "Ticket recovery failed in guild %s" + " (%s)",
+                        guild.id,
+                        type(error).__name__,
+                    )
+
+    @commands.Cog.listener()
+    async def on_ready(self) -> None:
+        await self._recover()
+
+    @commands.Cog.listener()
+    async def on_resumed(self) -> None:
+        await self._recover()
+
+    async def show_ticket_types(self, interaction: discord.Interaction) -> None:
+        await self.legacy_panel(interaction)
+
+    async def create_ticket(self, interaction: discord.Interaction, type_key: str) -> None:
+        # V1 selects cannot supply the required intake form or current panel identity.
+        await self.legacy_panel(interaction)
+
+    async def claim_ticket(self, interaction: discord.Interaction) -> None:
+        await self.legacy_header(interaction)
+
+    async def close_ticket(self, interaction: discord.Interaction, reason: str) -> None:
+        await self.legacy_header(interaction)
+
+    async def reopen_ticket(self, interaction: discord.Interaction) -> None:
+        await self.legacy_header(interaction)
+
+    async def legacy_header(self, interaction: discord.Interaction) -> None:
+        if await self._maintenance_blocked(interaction):
             return
         await interaction.response.send_message(
-            "Choose a ticket type:",
-            view=TicketTypeView(types, on_select=self.create_ticket),
+            "This control is obsolete. Use the current ticket header or ask an administrator to adopt it.",
             ephemeral=True,
         )
 
-    async def create_ticket(self, interaction: discord.Interaction, type_key: str) -> None:
-        guild = interaction.guild
-        if guild is None or not isinstance(interaction.user, discord.Member):
-            await interaction.response.send_message(
-                "Tickets only work in a server.", ephemeral=True
-            )
-            return
-        lock = self._user_locks.setdefault((guild.id, interaction.user.id), asyncio.Lock())
-        async with lock:
-            active_id = await self._active_channel_id(guild, interaction.user.id)
-            if active_id is not None:
-                await interaction.response.send_message(
-                    f"You already have an active ticket: <#{active_id}>", ephemeral=True
-                )
-                return
-            types = {item.key: item for item in await self.tickets.list_types(guild.id)}
-            ticket_type = types.get(type_key)
-            if ticket_type is None:
-                await interaction.response.send_message(
-                    "That ticket type is no longer available.", ephemeral=True
-                )
-                return
-            category_resource = await self.resources.get(guild.id, ResourceKey.TICKET_CATEGORY)
-            category = (
-                guild.get_channel(category_resource.discord_id) if category_resource else None
-            )
-            if not isinstance(category, discord.CategoryChannel):
-                await interaction.response.send_message(
-                    "Ticket category is not configured. Please contact staff.", ephemeral=True
-                )
-                return
-            await interaction.response.defer(ephemeral=True)
-            safe_name = f"ticket-{interaction.user.name}".lower().replace(" ", "-")[:90]
-            channel = await guild.create_text_channel(
-                safe_name, category=category, reason="Ticket opened"
-            )
-            try:
-                await channel.set_permissions(
-                    interaction.user,
-                    view_channel=True,
-                    send_messages=True,
-                    read_message_history=True,
-                )
-                ticket = await self.tickets.create(
-                    guild.id, channel.id, interaction.user.id, type_key
-                )
-            except (Exception, asyncio.CancelledError):
-                try:
-                    await channel.delete(reason="Ticket creation failed")
-                except discord.HTTPException:
-                    logger.exception(
-                        "Could not delete orphan ticket channel %s in guild %s",
-                        channel.id,
-                        guild.id,
-                    )
-                raise
-        embed = discord.Embed(
-            title=f"{ticket_type.label} · Ticket #{ticket.id}",
-            description=(
-                f"Opened by {interaction.user.mention}.\n\n{ticket_type.description}\n\n"
-                "Staff can claim or close this ticket with the controls below."
-            ),
-            color=discord.Color.blurple(),
-        )
-        await channel.send(
-            content=interaction.user.mention, embed=embed, view=self._controls_view()
-        )
-        await interaction.followup.send(f"Created {channel.mention}.", ephemeral=True)
-
-    def _controls_view(self) -> TicketControlsView:
-        return TicketControlsView(
-            on_claim=self.claim_ticket, on_close=self.close_ticket, on_reopen=self.reopen_ticket
-        )
-
-    async def _active_channel_id(self, guild: discord.Guild, opener_id: int) -> int | None:
-        active = await self.tickets.active_for_user(guild.id, opener_id)
-        if active is None:
-            return None
-        if guild.get_channel(active.channel_id) is None:
-            try:
-                await guild.fetch_channel(active.channel_id)
-            except discord.NotFound:
-                await self.tickets.mark_deleted(active.channel_id)
-                return None
-            except discord.HTTPException as error:
-                logger.warning(
-                    "Could not verify active ticket channel %s: %s", active.channel_id, error
-                )
-        return active.channel_id
-
-    @staticmethod
-    def _staff(interaction: discord.Interaction) -> bool:
-        user = interaction.user
-        return isinstance(user, discord.Member) and (
-            user.guild_permissions.manage_channels or user.guild_permissions.moderate_members
-        )
-
-    async def claim_ticket(self, interaction: discord.Interaction) -> None:
-        if interaction.channel_id is None or not self._staff(interaction):
-            await interaction.response.send_message("Staff permission is required.", ephemeral=True)
-            return
-        ticket = await self.tickets.get_by_channel(interaction.channel_id)
-        if ticket is None or ticket.status not in {"open", "claimed"}:
-            await interaction.response.send_message("This is not an active ticket.", ephemeral=True)
-            return
-        updated = await self.tickets.claim(interaction.channel_id, interaction.user.id)
-        await interaction.response.send_message(
-            f"Claimed by {interaction.user.mention}." if updated else "Ticket not found."
-        )
-
-    async def _resolve_member(
-        self, guild: discord.Guild, user_id: int
-    ) -> tuple[discord.Member | None, bool]:
-        member = guild.get_member(user_id)
-        if member is not None:
-            return member, False
-        if callable(getattr(guild, "fetch_member", None)):
-            try:
-                return await guild.fetch_member(user_id), False
-            except discord.NotFound:
-                return None, False
-            except discord.HTTPException as error:
-                logger.warning(
-                    "Could not look up ticket opener guild_id=%s user_id=%s: %s",
-                    guild.id,
-                    user_id,
-                    error,
-                )
-                return None, True
-        return None, False
-
-    async def close_ticket(self, interaction: discord.Interaction, reason: str) -> None:
-        channel = interaction.channel
-        if not isinstance(channel, discord.TextChannel) or not self._staff(interaction):
-            await interaction.response.send_message("Staff permission is required.", ephemeral=True)
-            return
-        ticket = await self.tickets.get_by_channel(channel.id)
-        if ticket is None or ticket.status == "closed":
-            await interaction.response.send_message(
-                "This ticket is already closed or unavailable.", ephemeral=True
-            )
-            return
-        await interaction.response.defer(ephemeral=True)
-        lock = self._user_locks.setdefault((channel.guild.id, ticket.opener_id), asyncio.Lock())
-        async with lock:
-            updated = await self.tickets.close(channel.id, interaction.user.id, reason)
-            if updated is None:
-                await interaction.followup.send(
-                    "This ticket is already closed or unavailable.", ephemeral=True
-                )
-                return
-            transcript = await self._transcript(channel)
-            opener, lookup_failed = await self._resolve_member(channel.guild, updated.opener_id)
-            permissions_failed = False
-            if opener is not None:
-                try:
-                    await channel.set_permissions(opener, view_channel=False, send_messages=False)
-                except discord.HTTPException as error:
-                    logger.warning(
-                        "Could not update opener permissions for ticket %s: %s", updated.id, error
-                    )
-                    permissions_failed = True
-            await channel.edit(
-                name=f"closed-{_base_ticket_channel_name(channel.name, updated.id)}"[:100],
-                reason="Ticket closed",
-            )
-            logged = await self._send_transcript(channel.guild, updated, transcript)
-        reply = (
-            "Ticket closed and transcript logged."
-            if logged
-            else "Ticket closed, but the transcript could not be logged. Check the ticket logs channel."
-        )
-        if lookup_failed or permissions_failed:
-            reply += " Opener channel permissions could not be updated. Check them manually."
-        await interaction.followup.send(reply, ephemeral=True)
-
-    async def reopen_ticket(self, interaction: discord.Interaction) -> None:
-        channel = interaction.channel
-        if not isinstance(channel, discord.TextChannel) or not self._staff(interaction):
-            await interaction.response.send_message("Staff permission is required.", ephemeral=True)
-            return
-        ticket = await self.tickets.get_by_channel(channel.id)
-        if ticket is None or ticket.status != "closed":
-            await interaction.response.send_message("This ticket is not closed.", ephemeral=True)
-            return
-        await interaction.response.defer(ephemeral=True)
-        lock = self._user_locks.setdefault((channel.guild.id, ticket.opener_id), asyncio.Lock())
-        async with lock:
-            active_id = await self._active_channel_id(channel.guild, ticket.opener_id)
-            if active_id is not None:
-                await interaction.followup.send(
-                    f"The opener already has an active ticket: <#{active_id}>", ephemeral=True
-                )
-                return
-            updated = await self.tickets.reopen(channel.id, interaction.user.id)
-            if updated is None:
-                await interaction.followup.send("This ticket is not closed.", ephemeral=True)
-                return
-            opener, lookup_failed = await self._resolve_member(channel.guild, updated.opener_id)
-            permissions_failed = False
-            if opener is not None:
-                try:
-                    await channel.set_permissions(
-                        opener, view_channel=True, send_messages=True, read_message_history=True
-                    )
-                except discord.HTTPException as error:
-                    logger.warning(
-                        "Could not restore opener permissions for ticket %s: %s", updated.id, error
-                    )
-                    permissions_failed = True
-            await channel.edit(
-                name=_base_ticket_channel_name(channel.name, updated.id)[:100],
-                reason="Ticket reopened",
-            )
-        reply = "Ticket reopened."
-        if lookup_failed or permissions_failed:
-            reply += " Opener channel permissions could not be restored. Check them manually."
-        await interaction.followup.send(reply, ephemeral=True)
-
-    async def _transcript(self, channel: discord.TextChannel) -> bytes:
-        lines: list[str] = []
-        async for message in channel.history(limit=500, oldest_first=True):
-            timestamp = message.created_at.isoformat()
-            content = message.content.replace("\n", " ") if message.content else "[no text content]"
-            attachments = " ".join(attachment.url for attachment in message.attachments)
-            lines.append(
-                f"[{timestamp}] {message.author} ({message.author.id}): {content} {attachments}".rstrip()
-            )
-        return ("\n".join(lines) + "\n").encode("utf-8")
-
-    async def _send_transcript(
-        self, guild: discord.Guild, ticket: TicketRecord, transcript: bytes
-    ) -> bool:
-        resource = await self.resources.get(guild.id, ResourceKey.TICKET_LOGS)
-        channel = guild.get_channel(resource.discord_id) if resource else None
-        if not isinstance(channel, discord.TextChannel):
-            return False
-        file = discord.File(io.BytesIO(transcript), filename=f"ticket-{ticket.id}.txt")
-        embed = discord.Embed(title=f"Ticket #{ticket.id} closed", color=discord.Color.dark_grey())
-        embed.add_field(name="Opener", value=f"<@{ticket.opener_id}>")
-        embed.add_field(name="Type", value=ticket.type_key)
-        embed.add_field(name="Closed by", value=f"<@{ticket.closed_by}>")
-        embed.add_field(
-            name="Reason", value=(ticket.close_reason or "No reason")[:1024], inline=False
-        )
-        try:
-            await channel.send(embed=embed, file=file)
-        except discord.HTTPException as error:
-            logger.warning("Could not send transcript for ticket %s: %s", ticket.id, error)
-            return False
-        return True
-
     @commands.Cog.listener()
     async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel) -> None:
-        ticket = await self.tickets.get_by_channel(channel.id)
-        if ticket is None or ticket.status == "deleted":
+        if self._read_only:
             return
-        await self.tickets.mark_deleted(channel.id)
-        resource = await self.resources.get(channel.guild.id, ResourceKey.TICKET_LOGS)
-        log_channel = channel.guild.get_channel(resource.discord_id) if resource else None
-        if isinstance(log_channel, discord.TextChannel):
-            await log_channel.send(f"Ticket `#{ticket.id}` channel was deleted manually.")
+        if self.operations is not None:
+            await self.operations.channel_deleted(channel.guild.id, channel.id)
+            return
 
 
 async def setup(bot: commands.Bot) -> None:
     runtime = require_runtime(bot, "TicketsCog")
-    cog = TicketsCog(bot, runtime.tickets, runtime.resources, runtime.features)
-    runtime.ticket_panel_opener = cog.show_ticket_types
-    bot.add_view(TicketPanelView(on_open=cog.show_ticket_types))
-    bot.add_view(cog._controls_view())
+    operations = TicketOperations(
+        runtime.tickets,
+        runtime.ticket_repository,
+        runtime.resources,
+        runtime.features,
+        TicketPrivacy(runtime.ticket_repository, runtime.resources),
+        read_only=runtime.settings.cutover_read_only,
+        background_enabled=runtime.settings.enable_background_tasks,
+    )
+    cog = TicketsCog(bot, runtime.tickets, runtime.resources, runtime.features, operations)
+    operations.panel_view = lambda types: TicketPersistentPanel(types, cog.select_topic)
+    operations.staff_view = lambda record: TicketStaffView(record, cog.staff_control)
+    operations.message_content = (
+        runtime.settings.enable_message_content and bot.intents.message_content
+    )
+    bot.add_view(TicketStaffView(None, cog.staff_control))
+    runtime.ticket_panel_opener = cog.legacy_panel
+    runtime.ticket_panel_refresh = operations.refresh_panel
+    bot.add_view(TicketPanelView(on_open=cog.legacy_panel))
+    bot.add_view(
+        TicketPersistentPanel(
+            [TicketTypeRecord(0, "unavailable", "Unavailable", "Refresh the panel", True)],
+            cog.select_topic,
+        )
+    )
+    bot.add_view(
+        TicketControlsView(
+            on_claim=cog.legacy_header,
+            on_close=cog.close_ticket,
+            on_reopen=cog.legacy_header,
+        )
+    )
     await bot.add_cog(cog)

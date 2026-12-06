@@ -4,7 +4,7 @@ import asyncio
 import io
 import logging
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack, suppress
 from dataclasses import replace
 from datetime import datetime
@@ -41,6 +41,7 @@ from marwie_bot.features.message_logs.render import (
     render_message_delete_embed,
     render_message_edit_embed,
 )
+from marwie_bot.features.tickets.permissions import is_ticket_topic
 from marwie_bot.runtime import require_runtime
 from marwie_bot.shared.formatting import DISCORD_EMBED_TOTAL_LIMIT
 
@@ -121,11 +122,13 @@ class MessageLogsCog(commands.Cog):
         settings: Settings | None = None,
         http_session: aiohttp.ClientSession | None = None,
         clock: Callable[[], datetime] | None = None,
+        protected_channels: Callable[[int], Awaitable[frozenset[int]]] | None = None,
     ) -> None:
         self.bot = bot
         self.resources = resources
         self.features = features
         self.cache = cache
+        self._protected_channels = protected_channels
         settings = settings or getattr(bot, "settings", None)
         self._read_only = getattr(settings, "cutover_read_only", False)
         self._enable_background_tasks = getattr(settings, "enable_background_tasks", False)
@@ -196,6 +199,8 @@ class MessageLogsCog(commands.Cog):
         source = guild.get_channel_or_thread(source_channel_id)
         if source is None:
             return None
+        if is_ticket_topic(getattr(source, "topic", None)):
+            return None
         source_ids = {source_channel_id}
         category_ids = {getattr(source, "category_id", None)}
         role = guild.default_role
@@ -212,7 +217,11 @@ class MessageLogsCog(commands.Cog):
             parent = getattr(source, "parent", None)
             if parent is None and parent_id is not None:
                 parent = guild.get_channel(parent_id)
-            if parent is None or not _viewable(parent, role):
+            if (
+                parent is None
+                or not _viewable(parent, role)
+                or is_ticket_topic(getattr(parent, "topic", None))
+            ):
                 return None
             source_ids.add(parent_id if parent_id is not None else parent.id)
             category_ids.add(getattr(parent, "category_id", None))
@@ -228,11 +237,32 @@ class MessageLogsCog(commands.Cog):
             return None
         if any(mapped.get(key) in source_ids for key in SENSITIVE_RESOURCE_KEYS):
             return None
+        protected: frozenset[int] = frozenset()
+        if self._protected_channels is not None:
+            try:
+                protected = await self._protected_channels(guild.id)
+            except Exception:
+                logger.exception("Could not classify ticket privacy for guild %s", guild.id)
+                return None
+        if source_ids.intersection(protected):
+            return None
         destination_id = mapped.get(ResourceKey.MESSAGE_LOG)
         if destination_id is None:
             return None
         destination = guild.get_channel(destination_id)
         if not isinstance(destination, discord.TextChannel):
+            return None
+        if destination_id in protected or is_ticket_topic(getattr(destination, "topic", None)):
+            return None
+        if (
+            ticket_category is not None
+            and getattr(destination, "category_id", None) == ticket_category
+        ):
+            return None
+        if any(
+            mapped.get(key) == destination_id
+            for key in SENSITIVE_RESOURCE_KEYS - {ResourceKey.MESSAGE_LOG}
+        ):
             return None
         public = _viewable(destination, role)
         if public:
@@ -741,5 +771,6 @@ async def setup(bot: commands.Bot) -> None:
             runtime.message_log_cache,
             settings=runtime.settings,
             clock=runtime.clock,
+            protected_channels=runtime.ticket_repository.protected_channel_ids,
         )
     )

@@ -246,6 +246,8 @@ class GuildSnapshotBuilder:
         resource_by_key = {record.key: record for record in resource_records}
         resources = []
         for key in ResourceKey:
+            if key is ResourceKey.TICKET_SUPPORT_ROLE:
+                continue  # Discord-only support-role configuration.
             resource_record = resource_by_key.get(key)
             resolved = (
                 _resource_value(guild, key, resource_record.discord_id)

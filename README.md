@@ -244,3 +244,7 @@ The Discord token is stored outside the repository. Because the former Bot-Hosti
 ## Project workflow
 
 Read `AGENTS.md` before implementation work. Non-trivial changes require a spec and implementation plan under `docs/superpowers/`.
+
+### Ticket V2
+
+Configure a dedicated support role, ticket category, panel, and restricted transcript log. Review access using `/ticket repair action:review-access`, then refresh the panel. Ticket closure verifies access before recording a pending transcript. Keep closed channels until staff confirm history and preserve needed attachment files. No automatic deletion or archiving is performed. See the ticket V2 operation and cleanup section in the command manual.

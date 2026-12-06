@@ -4,7 +4,7 @@ from collections.abc import Awaitable, Callable
 
 import discord
 
-from marwie_bot.features.tickets.service import TicketTypeRecord
+from marwie_bot.features.tickets.service import TicketRecord, TicketTypeRecord
 
 TicketCallback = Callable[[discord.Interaction], Awaitable[None]]
 TicketValueCallback = Callable[[discord.Interaction, str], Awaitable[None]]
@@ -133,3 +133,176 @@ class TicketControlsView(discord.ui.View):
             )
             return
         await self._on_reopen(interaction)
+
+
+TicketIntakeCallback = Callable[[discord.Interaction, int, int, str, str, str], Awaitable[None]]
+
+
+class TicketIntakeModal(discord.ui.Modal, title="Open support ticket"):
+    subject = discord.ui.TextInput(label="Subject", min_length=1, max_length=100)  # type: ignore[var-annotated]
+    description = discord.ui.TextInput(
+        label="Description", style=discord.TextStyle.paragraph, min_length=1, max_length=1000
+    )  # type: ignore[var-annotated]
+
+    def __init__(
+        self,
+        actor_id: int,
+        guild_id: int,
+        channel_id: int,
+        message_id: int,
+        type_key: str,
+        callback: TicketIntakeCallback,
+    ) -> None:
+        super().__init__(timeout=300)
+        self.actor_id, self.guild_id = actor_id, guild_id
+        self.channel_id, self.message_id, self.type_key = channel_id, message_id, type_key
+        self.callback = callback
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.actor_id or interaction.guild_id != self.guild_id:
+            await interaction.response.send_message(
+                "This ticket form belongs to another interaction.", ephemeral=True
+            )
+            return
+        await self.callback(
+            interaction,
+            self.channel_id,
+            self.message_id,
+            self.type_key,
+            str(self.subject),
+            str(self.description),
+        )
+
+
+class TicketContinueView(discord.ui.View):
+    def __init__(self, modal: TicketIntakeModal) -> None:
+        super().__init__(timeout=120)
+        self.modal = modal
+
+    @discord.ui.button(label="Continue", style=discord.ButtonStyle.primary)
+    async def proceed(
+        self, interaction: discord.Interaction, _: discord.ui.Button[discord.ui.View]
+    ) -> None:
+        if (
+            interaction.user.id != self.modal.actor_id
+            or interaction.guild_id != self.modal.guild_id
+        ):
+            await interaction.response.send_message(
+                "This selection belongs to another member.", ephemeral=True
+            )
+            return
+        await interaction.response.send_modal(self.modal)
+        self.stop()
+
+
+class TicketPersistentSelect(discord.ui.Select):
+    def __init__(self, types: list[TicketTypeRecord], on_select: TicketValueCallback) -> None:
+        if not 1 <= len(types) <= 25:
+            raise ValueError("The persistent ticket panel requires 1-25 enabled topics.")
+        super().__init__(
+            custom_id="marwie:ticket:type:v2",
+            placeholder="Choose a support topic",
+            options=[
+                discord.SelectOption(
+                    label=item.label[:80], value=item.key, description=item.description[:100]
+                )
+                for item in types
+            ],
+        )
+        self.on_select = on_select
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await self.on_select(interaction, self.values[0])
+
+
+class TicketPersistentPanel(discord.ui.View):
+    def __init__(self, types: list[TicketTypeRecord], on_select: TicketValueCallback) -> None:
+        super().__init__(timeout=None)
+        self.add_item(TicketPersistentSelect(types, on_select))
+
+
+class StaffCloseModal(discord.ui.Modal, title="Close ticket"):
+    reason = discord.ui.TextInput(label="Reason", required=False, max_length=1000)  # type: ignore[var-annotated]
+
+    def __init__(
+        self,
+        actor_id: int,
+        guild_id: int,
+        channel_id: int,
+        header_id: int,
+        version: int,
+        callback: Callable[[discord.Interaction, int, int, int, str], Awaitable[None]],
+    ) -> None:
+        super().__init__(timeout=300)
+        self.actor_id, self.guild_id, self.channel_id = actor_id, guild_id, channel_id
+        self.header_id, self.version, self.callback = header_id, version, callback
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if (
+            interaction.user.id != self.actor_id
+            or interaction.guild_id != self.guild_id
+            or interaction.channel_id != self.channel_id
+        ):
+            await interaction.response.send_message(
+                "This ticket form belongs to another interaction.", ephemeral=True
+            )
+            return
+        await self.callback(
+            interaction, self.channel_id, self.header_id, self.version, str(self.reason)
+        )
+
+
+class StaffContinueView(discord.ui.View):
+    def __init__(self, modal: StaffCloseModal) -> None:
+        super().__init__(timeout=120)
+        self.modal = modal
+
+    @discord.ui.button(label="Continue to close form", style=discord.ButtonStyle.danger)
+    async def proceed(
+        self, interaction: discord.Interaction, _: discord.ui.Button[discord.ui.View]
+    ) -> None:
+        if (
+            interaction.user.id != self.modal.actor_id
+            or interaction.guild_id != self.modal.guild_id
+            or interaction.channel_id != self.modal.channel_id
+        ):
+            await interaction.response.send_message(
+                "This confirmation belongs to another interaction.", ephemeral=True
+            )
+            return
+        await interaction.response.send_modal(self.modal)
+        self.stop()
+
+
+class TicketStaffView(discord.ui.View):
+    def __init__(self, record: TicketRecord | None, callback: TicketValueCallback) -> None:
+        super().__init__(timeout=None)
+        choices = (
+            ("claim", "Claim", discord.ButtonStyle.secondary),
+            ("close", "Close", discord.ButtonStyle.danger),
+            ("reopen", "Reopen", discord.ButtonStyle.success),
+            ("retry", "Retry transcript", discord.ButtonStyle.secondary),
+        )
+        for action, label, style in choices:
+            if record is not None:
+                if record.pending_action or record.status not in ("open", "claimed", "closed"):
+                    continue
+                if record.status == "closed" and action not in ("reopen", "retry"):
+                    continue
+                if record.status != "closed" and (
+                    action in ("reopen", "retry")
+                    or (action == "claim" and record.claimed_by is not None)
+                ):
+                    continue
+            self.add_item(TicketStaffButton(action, label, style, callback))
+
+
+class TicketStaffButton(discord.ui.Button[discord.ui.View]):
+    def __init__(
+        self, action: str, label: str, style: discord.ButtonStyle, callback: TicketValueCallback
+    ) -> None:
+        super().__init__(label=label, style=style, custom_id=f"marwie:ticket:staff:v2:{action}")
+        self.action, self.handler = action, callback
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await self.handler(interaction, self.action)
