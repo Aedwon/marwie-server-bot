@@ -10,6 +10,7 @@ from marwie_bot.features.tickets.repository import SQLAlchemyTicketRepository
 from marwie_bot.features.tickets.service import TicketGuildRecord
 
 TICKET_TOPIC_PREFIX = "marwie:ticket:v2:"
+PRIVATE_TICKET_TOPIC = "Private support ticket"
 
 
 class TicketAccessError(ValueError):
@@ -27,7 +28,9 @@ class TicketAccessError(ValueError):
 
 
 def is_ticket_topic(topic: object) -> bool:
-    return isinstance(topic, str) and topic.startswith(TICKET_TOPIC_PREFIX)
+    return isinstance(topic, str) and (
+        topic == PRIVATE_TICKET_TOPIC or topic.startswith(TICKET_TOPIC_PREFIX)
+    )
 
 
 def is_staff(member: discord.Member, role_id: int, guild_id: int) -> bool:

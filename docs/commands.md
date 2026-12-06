@@ -662,7 +662,7 @@ Example: `/ticket repair action:review-access`.
 
 The public selector reads **Choose a topic**. The intake form is **Open a ticket** with Subject and Description fields; the close confirmation uses **Continue** and an optional Reason. Ticket topic updates prompt the administrator to refresh with `/ticket-panel post`. The repair choices are Review access, Use existing panel, Use existing header, Retry ticket or panel, and Release unused reservation; the action values above are unchanged.
 
-Member errors explain the next action without exposing permission or configuration details; administrators still receive specific repair instructions. Compact recovery references remain in panel, header and transcript footers, and existing full references remain valid. The Transcript field distinguishes saved, incomplete, failed, unverified and pending; incomplete or unverified transcripts never authorize deletion.
+Member errors explain the next action without exposing permission or configuration details; administrators still receive specific repair instructions. Panel and ticket headers keep recovery references in Discord component metadata, with no visible technical footer. Existing full and compact footers remain valid until refreshed. Unavailable panels use a disabled status control. The channel topic becomes Private support ticket after opening is committed; both old and new topics retain privacy protections. Restricted transcript logs retain exact delivery references. The Transcript field distinguishes saved, incomplete, failed, unverified and pending; incomplete or unverified transcripts never authorize deletion.
 
 The panel and ticket buttons are Discord component interactions, not slash commands.
 

@@ -118,6 +118,7 @@ async def test_support_role_mapping_rejects_everyone() -> None:
 
 def test_ticket_marker_is_protected_even_before_adoption() -> None:
     assert is_ticket_topic("marwie:ticket:v2:abc")
+    assert is_ticket_topic("Private support ticket")
     assert not is_ticket_topic(None)
     assert not is_ticket_topic("ordinary channel")
 

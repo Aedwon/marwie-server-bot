@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Awaitable, Callable
+from typing import Any, Self
 
 import discord
 
@@ -8,6 +10,52 @@ from marwie_bot.features.tickets.service import TicketRecord, TicketTypeRecord
 
 TicketCallback = Callable[[discord.Interaction], Awaitable[None]]
 TicketValueCallback = Callable[[discord.Interaction, str], Awaitable[None]]
+
+PANEL_COMPONENT_PREFIX = "marwie:ticket:type:v3:"
+HEADER_COMPONENT_PREFIX = "marwie:ticket:staff:v3:"
+TicketItemType = type[discord.ui.DynamicItem[discord.ui.Item[Any]]]
+
+
+def ticket_item_type(
+    on_select: TicketValueCallback, on_staff: TicketValueCallback
+) -> TicketItemType:
+    # Bind the handlers to this cog instance. Register the class on every startup;
+    # Discord reconstructs its base item from the actual message, even after restart.
+    class TicketItem(
+        discord.ui.DynamicItem[discord.ui.Item[Any]],
+        template=r"marwie:ticket:(?:type:v3:[A-Za-z0-9_-]{1,64}|staff:v3:[A-Za-z0-9_-]{1,64}:(?:claim|close|reopen|retry))",
+    ):
+        @classmethod
+        async def from_custom_id(
+            cls,
+            interaction: discord.Interaction,
+            item: discord.ui.Item[Any],
+            match: re.Match[str],
+            /,
+        ) -> Self:
+            return cls(item)
+
+        async def callback(self, interaction: discord.Interaction) -> None:
+            if isinstance(self.item, discord.ui.Select) and self.custom_id.startswith(
+                PANEL_COMPONENT_PREFIX
+            ):
+                if not self.item.disabled and self.item.values:
+                    await on_select(interaction, self.item.values[0])
+            elif (
+                isinstance(self.item, discord.ui.Button)
+                and self.custom_id.startswith(HEADER_COMPONENT_PREFIX)
+                and not self.item.disabled
+            ):
+                await on_staff(interaction, self.custom_id.rsplit(":", 1)[-1])
+
+    return TicketItem
+
+
+def marker_view(custom_id: str, label: str) -> discord.ui.View:
+    # A disabled state indicator carries recovery identity without visible technical text.
+    view = discord.ui.View(timeout=None)
+    view.add_item(discord.ui.Button(label=label, custom_id=custom_id, disabled=True))
+    return view
 
 
 class TicketTypeSelect(discord.ui.Select):
@@ -220,9 +268,23 @@ class TicketPersistentSelect(discord.ui.Select):
 
 
 class TicketPersistentPanel(discord.ui.View):
-    def __init__(self, types: list[TicketTypeRecord], on_select: TicketValueCallback) -> None:
+    def __init__(
+        self,
+        types: list[TicketTypeRecord],
+        on_select: TicketValueCallback,
+        *,
+        marker: str | None = None,
+        item_type: TicketItemType | None = None,
+    ) -> None:
         super().__init__(timeout=None)
-        self.add_item(TicketPersistentSelect(types, on_select))
+        select = TicketPersistentSelect(types, on_select)
+        if marker is not None:
+            if item_type is None:
+                raise ValueError("A marked panel needs dynamic dispatch.")
+            select.custom_id = PANEL_COMPONENT_PREFIX + marker
+            self.add_item(item_type(select))
+        else:
+            self.add_item(select)
 
 
 class StaffCloseModal(discord.ui.Modal, title="Close ticket"):
@@ -281,7 +343,13 @@ class StaffContinueView(discord.ui.View):
 
 
 class TicketStaffView(discord.ui.View):
-    def __init__(self, record: TicketRecord | None, callback: TicketValueCallback) -> None:
+    def __init__(
+        self,
+        record: TicketRecord | None,
+        callback: TicketValueCallback,
+        *,
+        item_type: TicketItemType | None = None,
+    ) -> None:
         super().__init__(timeout=None)
         choices = (
             ("claim", "Claim", discord.ButtonStyle.secondary),
@@ -291,7 +359,7 @@ class TicketStaffView(discord.ui.View):
         )
         for action, label, style in choices:
             if record is not None:
-                if record.pending_action or record.status not in ("open", "claimed", "closed"):
+                if record.status not in ("provisioning", "open", "claimed", "closed"):
                     continue
                 if record.status == "closed" and action not in ("reopen", "retry"):
                     continue
@@ -300,7 +368,19 @@ class TicketStaffView(discord.ui.View):
                     or (action == "claim" and record.claimed_by is not None)
                 ):
                     continue
-            self.add_item(TicketStaffButton(action, label, style, callback))
+            button = TicketStaffButton(action, label, style, callback)
+            if record is not None and record.operation_marker and item_type is not None:
+                button.custom_id = HEADER_COMPONENT_PREFIX + record.operation_marker + ":" + action
+                button.disabled = bool(
+                    record.pending_action
+                    or record.status == "provisioning"
+                    or record.pending_phase == "header_replacing"
+                )
+                self.add_item(item_type(button))
+            elif record is None or (
+                not record.pending_action and record.status in ("open", "claimed", "closed")
+            ):
+                self.add_item(button)
 
 
 class TicketStaffButton(discord.ui.Button[discord.ui.View]):

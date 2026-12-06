@@ -14,7 +14,18 @@ from marwie_bot.features.message_logs.cog import MessageLogsCog
 
 
 @pytest.mark.parametrize(
-    "case", ["known", "thread", "marker", "destination", "lookup-failed", "normal"]
+    "case",
+    [
+        "known",
+        "thread",
+        "marker",
+        "readable-topic",
+        "readable-destination",
+        "readable-thread",
+        "destination",
+        "lookup-failed",
+        "normal",
+    ],
 )
 async def test_ticket_sources_and_destinations_fail_closed(tmp_path: Path, case: str) -> None:
     guild = MagicMock(spec=discord.Guild, id=1)
@@ -39,6 +50,18 @@ async def test_ticket_sources_and_destinations_fail_closed(tmp_path: Path, case:
         ids.add(10)
     elif case == "marker":
         src.topic = "marwie:ticket:v2:unadopted"
+    elif case == "readable-topic":
+        src.topic = "Private support ticket"
+    elif case == "readable-destination":
+        destination.topic = "Private support ticket"
+    elif case == "readable-thread":
+        parent = src
+        parent.topic = "Private support ticket"
+        src = MagicMock(spec=discord.Thread, id=11, parent_id=10, guild=guild)
+        src.type = discord.ChannelType.public_thread
+        src.parent = parent
+        src.is_private = lambda: False
+        src.permissions_for.return_value = discord.Permissions(view_channel=True)
     elif case == "destination":
         ids.add(20)
     guild.get_channel_or_thread.return_value = src

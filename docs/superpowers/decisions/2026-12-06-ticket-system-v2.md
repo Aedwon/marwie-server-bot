@@ -50,3 +50,7 @@ Keep the full marker in a shorter, lossless base64url representation in the pane
 ## Ticket copy polish during live acceptance
 
 Use short sentences and action-oriented recovery guidance; members get useful input errors, ticket references after a reserved creation, or a generic unavailable message instead of internal permission/configuration details. Admin errors retain exact repair actions. Display full recovery identities in compact footers, not truncated hashes; accept the prior formats during refresh/recovery. The operator-facing channel topic, configured topic labels/descriptions, and shared confirmation policy remain unchanged.
+
+## Remove member-visible recovery identifiers
+
+Owner rejected compact visible recovery references. Store exact panel/header identity in existing interactive component metadata, with disabled availability/pending controls where necessary. Register dynamic component dispatch at startup; recognize legacy and compact footer messages until they refresh in place. Once channel opening is durably committed, replace the exact provisioning topic with a human-readable privacy sentinel; both topics remain protected by the existing privacy classifier. Do not change an operator's unrelated topic. A failed cleanup retains the safe original topic. Restricted transcript logs retain their exact recovery metadata.

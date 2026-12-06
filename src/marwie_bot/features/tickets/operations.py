@@ -14,6 +14,7 @@ import discord
 from marwie_bot.config.resources import FeatureName, ResourceKey
 from marwie_bot.features.configuration.service import FeatureConfigService, ResourceService
 from marwie_bot.features.tickets.permissions import (
+    PRIVATE_TICKET_TOPIC,
     TICKET_TOPIC_PREFIX,
     StaffAccess,
     TicketAccessError,
@@ -38,6 +39,11 @@ from marwie_bot.features.tickets.transcript import (
     capture_boundary,
     capture_transcript,
     manifest,
+)
+from marwie_bot.features.tickets.views import (
+    HEADER_COMPONENT_PREFIX,
+    PANEL_COMPONENT_PREFIX,
+    marker_view,
 )
 
 logger = logging.getLogger(__name__)
@@ -77,8 +83,43 @@ def footer_matches(text: str | None, marker: str) -> bool:
     return text in (marker, display_marker(marker))
 
 
+def component_ids(message: discord.Message) -> set[str]:
+    return {
+        custom_id
+        for row in getattr(message, "components", ())
+        for child in getattr(row, "children", ())
+        if isinstance(custom_id := getattr(child, "custom_id", None), str)
+    }
+
+
 def message_marker(message: discord.Message, marker: str) -> bool:
-    return any(footer_matches(embed.footer.text, marker) for embed in message.embeds)
+    if any(footer_matches(embed.footer.text, marker) for embed in message.embeds):
+        return True
+    # New panel/header messages always contain exactly one embed. Match the
+    # complete marker and exact component kind, never a substring.
+    if len(message.embeds) != 1:
+        return False
+    ids = component_ids(message)
+    if marker.startswith(PANEL_PREFIX):
+        value = PANEL_COMPONENT_PREFIX + marker.removeprefix(PANEL_PREFIX)
+        return value in ids or value + ":paused" in ids
+    if marker.startswith(HEADER_PREFIX):
+        value = HEADER_COMPONENT_PREFIX + marker.removeprefix(HEADER_PREFIX) + ":"
+        return any(
+            value + action in ids for action in ("claim", "close", "reopen", "retry", "waiting")
+        )
+    return False
+
+
+def recognized_panel(message: discord.Message) -> bool:
+    return (
+        has_control(message, "marwie:ticket:open", "marwie:ticket:type:v2")
+        or any(ident.startswith(PANEL_COMPONENT_PREFIX) for ident in component_ids(message))
+        or any(
+            (embed.footer.text or "").startswith((PANEL_PREFIX, PANEL_COMPACT_PREFIX))
+            for embed in message.embeds
+        )
+    )
 
 
 def panel_footer(marker: str) -> str:
@@ -110,7 +151,7 @@ class TicketOperations:
         *,
         read_only: bool = False,
         background_enabled: bool = True,
-        panel_view: Callable[[list[TicketTypeRecord]], discord.ui.View] | None = None,
+        panel_view: Callable[[list[TicketTypeRecord], str], discord.ui.View] | None = None,
     ) -> None:
         self.tickets = tickets
         self.repo = repo
@@ -171,20 +212,21 @@ class TicketOperations:
     ) -> tuple[discord.Embed, discord.ui.View | None]:
         types = await self.tickets.list_types(guild.id)
         enabled = (await self.features.get(guild.id, FeatureName.TICKETS, fresh=True)).enabled
-        reason = "Tickets are temporarily unavailable. Contact staff."
-        view = None
+        reason = "Contact staff for help."
+        view = marker_view(PANEL_COMPONENT_PREFIX + marker + ":paused", "Tickets unavailable")
         if enabled and 0 < len(types) <= 25 and self.panel_view is not None:
             try:
                 await self.privacy.setup(guild)
             except (TicketAccessError, discord.HTTPException):
                 pass
             else:
-                view = self.panel_view(types)
-                reason = "Choose a topic to open a private ticket. Support staff and server administrators can read it."
+                view = self.panel_view(types, marker)
+                reason = (
+                    "Open a private ticket. Support staff and server administrators can read it."
+                )
         embed = discord.Embed(
             title="Support tickets", description=reason, color=discord.Color.blurple()
         )
-        embed.set_footer(text=panel_footer(marker))
         return embed, view
 
     async def _scan_panel(
@@ -203,10 +245,7 @@ class TicketOperations:
                 continue
             if marker is not None and panel_marker_matches(message, marker):
                 matching.append(message)
-            elif has_control(message, "marwie:ticket:open", "marwie:ticket:type:v2") or any(
-                (embed.footer.text or "").startswith((PANEL_PREFIX, PANEL_COMPACT_PREFIX))
-                for embed in message.embeds
-            ):
+            elif recognized_panel(message):
                 other.append(message)
         return matching, other
 
@@ -259,10 +298,7 @@ class TicketOperations:
                                 "Could not verify the saved panel. Use `/ticket repair`."
                             )
                         marked = panel_marker_matches(message, state.panel_marker)
-                        if not marked and not (
-                            state.panel_pending
-                            and has_control(message, "marwie:ticket:open", "marwie:ticket:type:v2")
-                        ):
+                        if not marked and not (state.panel_pending and recognized_panel(message)):
                             raise TicketAccessError(
                                 "Could not verify the saved panel. Use `/ticket repair`."
                             )
@@ -342,7 +378,7 @@ class TicketOperations:
                 and state.panel_channel_id == channel.id
                 and panel_marker_matches(message, state.panel_marker)
             )
-            recognized = has_control(message, "marwie:ticket:open", "marwie:ticket:type:v2")
+            recognized = recognized_panel(message)
             if (
                 state is not None
                 and state.panel_pending
@@ -426,10 +462,10 @@ class TicketOperations:
             if pending is None:
                 raise TicketAccessError("The ticket changed. Retry repair.")
             embed = message.embeds[0].copy()
-            embed.set_footer(text=display_marker(HEADER_PREFIX + marker))
+            embed.remove_footer()
             await message.edit(
                 embed=embed,
-                view=self.staff_view(record) if self.staff_view else None,
+                view=self._header_view(pending),
                 allowed_mentions=NO_MENTIONS,
             )
             if (
@@ -511,6 +547,16 @@ class TicketOperations:
                 matches.append(message)
         return matches
 
+    def _header_view(self, record: TicketRecord) -> discord.ui.View:
+        assert record.operation_marker
+        if self.staff_view is not None:
+            view = self.staff_view(record)
+            if view.children:
+                return view
+        return marker_view(
+            HEADER_COMPONENT_PREFIX + record.operation_marker + ":waiting", "Updating"
+        )
+
     @staticmethod
     def _opening_embed(record: TicketRecord, topic: TicketTypeRecord) -> discord.Embed:
         if not record.operation_marker or record.subject is None or record.description is None:
@@ -521,12 +567,11 @@ class TicketOperations:
 
         embed = discord.Embed(
             title=f"Ticket #{record.id} · {safe(topic.label)}"[:256],
-            description=f"**Subject:** {safe(record.subject)}\n\n{safe(record.description)}",
+            description=f"**{safe(record.subject)}**\n\n{safe(record.description)}",
             color=discord.Color.blurple(),
         )
         embed.add_field(name="Opened by", value=f"<@{record.opener_id}>", inline=True)
         embed.add_field(name="Status", value="Open", inline=True)
-        embed.set_footer(text=display_marker(HEADER_PREFIX + record.operation_marker))
         return embed
 
     async def _fresh_open_channel(
@@ -665,6 +710,7 @@ class TicketOperations:
             kwargs: dict[str, Any] = dict(
                 content=None if repeated_publication else f"<@&{setup.support_role.id}>",
                 embed=embed,
+                view=self._header_view(record),
                 allowed_mentions=NO_MENTIONS
                 if repeated_publication
                 else discord.AllowedMentions(
@@ -701,8 +747,7 @@ class TicketOperations:
         opened = await self.repo.finish_open(guild.id, record.id, record.version, header.id)
         if opened is None:
             raise TicketAccessError(f"Ticket #{record.id} opening is pending repair.")
-        if self.staff_view is not None:
-            await self._update_header_locked(guild, opened, setup, channel)
+        await self._update_header_locked(guild, opened, setup, channel)
         return opened
 
     async def open_ticket(
@@ -1042,11 +1087,19 @@ class TicketOperations:
             ):
                 return False
             embed = next(
-                item.copy()
-                for item in header.embeds
-                if footer_matches(item.footer.text, HEADER_PREFIX + record.operation_marker)
+                (
+                    item.copy()
+                    for item in header.embeds
+                    if footer_matches(item.footer.text, HEADER_PREFIX + record.operation_marker)
+                ),
+                None,
             )
-            embed.set_footer(text=display_marker(HEADER_PREFIX + record.operation_marker))
+            if embed is None:
+                # Component-identified headers are created with one embed.
+                if len(header.embeds) != 1:
+                    return False
+                embed = header.embeds[0].copy()
+            embed.remove_footer()
             for index in range(len(embed.fields) - 1, -1, -1):
                 if embed.fields[index].name in ("Status", "Transcript"):
                     embed.remove_field(index)
@@ -1072,8 +1125,22 @@ class TicketOperations:
                 else:
                     label = "Pending. Keep this channel."
                 embed.add_field(name="Transcript", value=label, inline=False)
-            view = self.staff_view(record) if self.staff_view is not None else None
+            view = self._header_view(record)
             await header.edit(embed=embed, view=view, allowed_mentions=NO_MENTIONS)
+            # The full channel marker is required until opening is durably committed.
+            # Keep a readable privacy sentinel afterwards; never overwrite staff topics.
+            if (
+                not record.pending_action
+                and channel.topic == TICKET_TOPIC_PREFIX + record.operation_marker
+            ):
+                try:
+                    await channel.edit(
+                        topic=PRIVATE_TICKET_TOPIC, reason=f"Support ticket #{record.id} opened"
+                    )
+                except discord.HTTPException:
+                    logger.warning(
+                        "Ticket %s topic cleanup needs retry in guild %s", record.id, guild.id
+                    )
             if record.pending_phase == "header_update" and not record.pending_action:
                 await self._patch(record, pending_phase=None)
             return True
@@ -1204,7 +1271,6 @@ class TicketOperations:
                 title=f"Ticket #{record.id}",
                 description="See earlier messages for the original request.",
             )
-            embed.set_footer(text=display_marker(HEADER_PREFIX + marker))
             fresh = await self.privacy.channel(guild, channel.id)
             if fresh is None:
                 raise TicketAccessError("Ticket channel no longer exists.")
@@ -1219,7 +1285,9 @@ class TicketOperations:
                 opener=opener,
             )
             channel = fresh
-            header = await channel.send(embed=embed, allowed_mentions=NO_MENTIONS)
+            header = await channel.send(
+                embed=embed, view=self._header_view(record), allowed_mentions=NO_MENTIONS
+            )
         confirmed = await self._fetch_message(channel, header.id)
         if (
             confirmed is None

@@ -20,6 +20,7 @@ from marwie_bot.features.tickets.views import (
     TicketPanelView,
     TicketPersistentPanel,
     TicketStaffView,
+    ticket_item_type,
 )
 from marwie_bot.runtime import require_runtime
 
@@ -574,8 +575,14 @@ async def setup(bot: commands.Bot) -> None:
         background_enabled=runtime.settings.enable_background_tasks,
     )
     cog = TicketsCog(bot, runtime.tickets, runtime.resources, runtime.features, operations)
-    operations.panel_view = lambda types: TicketPersistentPanel(types, cog.select_topic)
-    operations.staff_view = lambda record: TicketStaffView(record, cog.staff_control)
+    item_type = ticket_item_type(cog.select_topic, cog.staff_control)
+    bot.add_dynamic_items(item_type)
+    operations.panel_view = lambda types, marker: TicketPersistentPanel(
+        types, cog.select_topic, marker=marker, item_type=item_type
+    )
+    operations.staff_view = lambda record: TicketStaffView(
+        record, cog.staff_control, item_type=item_type
+    )
     operations.message_content = (
         runtime.settings.enable_message_content and bot.intents.message_content
     )

@@ -19,6 +19,19 @@ from marwie_bot.features.tickets.repository import SQLAlchemyTicketRepository
 from marwie_bot.features.tickets.service import TicketService
 
 
+def components_for(view: object) -> list[Any]:
+    if not isinstance(view, discord.ui.View):
+        return []
+    return [discord.components.ActionRow(cast(Any, row)) for row in view.to_components()]
+
+
+def update_fake_message(message: Any, **kwargs: object) -> None:
+    if "embed" in kwargs:
+        message.embeds = [kwargs["embed"]]
+    if "view" in kwargs:
+        message.components = components_for(kwargs["view"])
+
+
 @pytest.fixture
 async def panel_env(tmp_path: Path) -> AsyncIterator[SimpleNamespace]:
     url = f"sqlite+aiosqlite:///{tmp_path / 'panel.db'}"
@@ -43,11 +56,16 @@ async def panel_env(tmp_path: Path) -> AsyncIterator[SimpleNamespace]:
             id=100 + len(messages),
             author=SimpleNamespace(id=99),
             embeds=[embed],
-            components=[],
+            components=components_for(kwargs.get("view")),
             channel=channel,
             guild=guild,
             edit=AsyncMock(),
         )
+
+        async def edit_message(**options: object) -> None:
+            update_fake_message(message, **options)
+
+        message.edit.side_effect = edit_message
         messages[message.id] = message
         return message
 
@@ -67,6 +85,18 @@ async def panel_env(tmp_path: Path) -> AsyncIterator[SimpleNamespace]:
     privacy.channel = AsyncMock(return_value=channel)
     privacy.setup = AsyncMock()
     ops = TicketOperations(service, repo, resources, features, privacy, read_only=False)
+    from marwie_bot.features.tickets.views import (
+        TicketPersistentPanel,
+        TicketStaffView,
+        ticket_item_type,
+    )
+
+    select_callback, staff_callback = AsyncMock(), AsyncMock()
+    item_type = ticket_item_type(select_callback, staff_callback)
+    ops.panel_view = lambda types, marker: TicketPersistentPanel(
+        types, select_callback, marker=marker, item_type=item_type
+    )
+    ops.staff_view = lambda record: TicketStaffView(record, staff_callback, item_type=item_type)
     try:
         yield SimpleNamespace(
             ops=ops, repo=repo, guild=guild, channel=channel, messages=messages, resources=resources
@@ -185,13 +215,25 @@ async def test_open_ticket_uses_one_explicit_private_create_and_durable_header(
                 author=SimpleNamespace(id=99),
                 embeds=[options["embed"]],
                 role_mentions=[role],
-                components=[],
+                components=components_for(options.get("view")),
+                edit=AsyncMock(),
             )
+            message.edit.side_effect = lambda **kwargs: update_fake_message(message, **kwargs)
             headers.append(message)
             return message
 
         channel.history.side_effect = history
         channel.send = AsyncMock(side_effect=send)
+        channel.fetch_message = AsyncMock(
+            side_effect=lambda ident: next(item for item in headers if item.id == ident)
+        )
+
+        async def edit_channel(**kwargs: object) -> MagicMock:
+            if "topic" in kwargs:
+                channel.topic = kwargs["topic"]
+            return channel
+
+        channel.edit = AsyncMock(side_effect=edit_channel)
         channels[channel.id] = channel
         return channel
 
@@ -244,6 +286,9 @@ async def test_open_ticket_uses_one_explicit_private_create_and_durable_header(
     assert record.header_message_id == 300
     assert record.subject is None
     assert record.description is None
+    assert headers[0].embeds[0].footer.text is None
+    assert "Subject:" not in headers[0].embeds[0].description
+    assert channels[200].topic == "Private support ticket"
 
 
 async def test_intake_rejects_stale_panel_and_paused_type_before_creation(
@@ -292,6 +337,8 @@ async def staff_env(panel_env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch)
     embed = discord.Embed(title="Ticket", description="Private subject")
     embed.set_footer(text="marwie:ticket-header:v2:" + record.operation_marker)
     header = MagicMock(spec=discord.Message, id=300, author=SimpleNamespace(id=99), embeds=[embed])
+    header.components = []
+    header.edit = AsyncMock(side_effect=lambda **kwargs: update_fake_message(header, **kwargs))
     channel.fetch_message = AsyncMock(return_value=header)
     ops.privacy.channel.return_value = channel
     ops.privacy.channel.side_effect = None
@@ -304,7 +351,10 @@ async def staff_env(panel_env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch)
             raise TicketAccessError("Permission mismatch.")
 
     async def edit(**kwargs: object) -> MagicMock:
-        channel.overwrites = kwargs["overwrites"]
+        if "overwrites" in kwargs:
+            channel.overwrites = kwargs["overwrites"]
+        if "topic" in kwargs:
+            channel.topic = kwargs["topic"]
         return channel
 
     monkeypatch.setattr("marwie_bot.features.tickets.operations.verify_ticket_access", verify)
@@ -507,7 +557,8 @@ async def test_close_race_and_reopen_competing_active_slot(staff_env: SimpleName
     assert competing.created
     with pytest.raises(TicketAccessError, match="another active"):
         await e.ops.staff_action(e.guild, 21, 200, 300, "reopen")
-    assert e.channel.edit.await_count == 1
+    assert sum("overwrites" in call.kwargs for call in e.channel.edit.await_args_list) == 1
+    assert sum("topic" in call.kwargs for call in e.channel.edit.await_args_list) == 1
 
 
 @pytest.mark.parametrize("case", ["departed", "admin", "lookup-error", "missing-log"])
@@ -538,7 +589,11 @@ async def test_close_access_outcomes(staff_env: SimpleNamespace, case: str) -> N
     if case == "admin":
         assert "administrators can still access" in reply
     else:
-        overwrites = e.channel.edit.await_args.kwargs["overwrites"]
+        overwrites = next(
+            call.kwargs["overwrites"]
+            for call in reversed(e.channel.edit.await_args_list)
+            if "overwrites" in call.kwargs
+        )
         target = next(key for key in overwrites if key.id == 20)
         assert isinstance(target, discord.Object)
         assert overwrites[target].view_channel is False
@@ -780,8 +835,7 @@ async def test_panel_compact_footer_refreshes_existing_legacy_message(
     e.channel.send.reset_mock()
     assert (await e.ops.refresh_panel(e.guild))["message_id"] == message.id
     edited = message.edit.call_args.kwargs["embed"]
-    assert edited.footer.text == "Panel: ABEiM0RVRneImaq7zN3u_w"
-    assert len(edited.footer.text) == 29
+    assert edited.footer.text is None
     message.embeds = [edited]
     assert (await e.ops.refresh_panel(e.guild))["message_id"] == message.id
     e.channel.send.assert_not_awaited()
@@ -797,12 +851,10 @@ async def test_panel_compact_publication_and_pending_recovery(
     state = await e.repo.guild_state(1)
     assert state is not None
     assert state.panel_marker
-    assert msg.embeds[0].footer.text.startswith("Panel: ")
-    encoded = msg.embeds[0].footer.text.removeprefix("Panel: ")
-    assert len(encoded) == 22
-    from base64 import urlsafe_b64decode
-
-    assert urlsafe_b64decode(encoded + "==").hex() == state.panel_marker
+    assert msg.embeds[0].footer.text is None
+    assert any(
+        state.panel_marker in child.custom_id for row in msg.components for child in row.children
+    )
     await e.repo.patch_guild(1, panel_message_id=None, panel_pending=True)
     e.channel.send.reset_mock()
     assert (await e.ops.refresh_panel(e.guild))["message_id"] == msg.id
@@ -810,34 +862,44 @@ async def test_panel_compact_publication_and_pending_recovery(
     assert not (await e.repo.guild_state(1)).panel_pending
 
 
+@pytest.mark.parametrize("legacy_format", ["full", "compact"])
 async def test_panel_mixed_marker_formats_still_block_duplicates(
     panel_env: SimpleNamespace,
+    legacy_format: str,
 ) -> None:
     e = panel_env
     marker = "00112233445546778899aabbccddeeff"
     await e.repo.patch_guild(1, panel_channel_id=10, panel_marker=marker, panel_pending=True)
-    compact = discord.Embed(title="Support tickets").set_footer(
-        text="Panel: ABEiM0RVRneImaq7zN3u_w"
-    )
     legacy = discord.Embed(title="Support tickets").set_footer(
-        text="marwie:ticket-panel:v2:" + marker
+        text=(
+            "marwie:ticket-panel:v2:" + marker
+            if legacy_format == "full"
+            else "Panel: ABEiM0RVRneImaq7zN3u_w"
+        )
     )
-    await e.channel.send(embed=compact)
+    embed, view = await e.ops._render_panel(e.guild, marker)
     await e.channel.send(embed=legacy)
+    await e.channel.send(embed=embed, view=view)
     e.channel.send.reset_mock()
     with pytest.raises(TicketAccessError, match="Multiple"):
         await e.ops.refresh_panel(e.guild)
     e.channel.send.assert_not_awaited()
 
 
+@pytest.mark.parametrize("hidden", [False, True])
 async def test_panel_unadopted_compact_disabled_panel_blocks_republication(
     panel_env: SimpleNamespace,
+    hidden: bool,
 ) -> None:
     e = panel_env
-    compact = discord.Embed(title="Support tickets").set_footer(
-        text="Panel: ABEiM0RVRneImaq7zN3u_w"
-    )
-    await e.channel.send(embed=compact)
+    if hidden:
+        embed, view = await e.ops._render_panel(e.guild, "00112233445546778899aabbccddeeff")
+        await e.channel.send(embed=embed, view=view)
+    else:
+        compact = discord.Embed(title="Support tickets").set_footer(
+            text="Panel: ABEiM0RVRneImaq7zN3u_w"
+        )
+        await e.channel.send(embed=compact)
     e.channel.send.reset_mock()
     with pytest.raises(TicketAccessError, match="Existing panels"):
         await e.ops.refresh_panel(e.guild)
@@ -875,21 +937,20 @@ async def test_member_ticket_panel_and_forms_have_concise_copy(panel_env: Simple
         StaffCloseModal,
         StaffContinueView,
         TicketIntakeModal,
-        TicketPersistentPanel,
     )
 
     e = panel_env
     await e.repo.upsert_type(1, "general", "Helpdesk", "Questions for staff.")
-    e.ops.panel_view = lambda types: TicketPersistentPanel(types, AsyncMock())
+    assert e.ops.panel_view is not None
     embed, view = await e.ops._render_panel(e.guild, "00112233445546778899aabbccddeeff")
     assert embed.title == "Support tickets"
     assert embed.description == (
-        "Choose a topic to open a private ticket. Support staff and server administrators can read it."
+        "Open a private ticket. Support staff and server administrators can read it."
     )
-    assert embed.footer.text == "Panel: ABEiM0RVRneImaq7zN3u_w"
+    assert embed.footer.text is None
     assert view is not None
-    assert view.children[0].placeholder == "Choose a topic"
-    assert view.children[0].options[0].label == "Helpdesk"
+    assert view.children[0].item.placeholder == "Choose a topic"
+    assert view.children[0].item.options[0].label == "Helpdesk"
     modal = TicketIntakeModal(20, 1, 10, 100, "general", AsyncMock())
     assert modal.title == "Open a ticket"
     assert modal.subject.placeholder == "What do you need help with?"
@@ -903,8 +964,13 @@ async def test_member_ticket_panel_and_forms_have_concise_copy(panel_env: Simple
     assert getattr(StaffContinueView(close).children[0], "label", None) == "Continue"
     e.ops.features.get.return_value.enabled = False
     embed, view = await e.ops._render_panel(e.guild, "00112233445546778899aabbccddeeff")
-    assert embed.description == "Tickets are temporarily unavailable. Contact staff."
-    assert view is None
+    assert embed.description == "Contact staff for help."
+    assert embed.footer.text is None
+    assert view is not None
+    assert all(
+        getattr(item, "disabled", False) or getattr(getattr(item, "item", None), "disabled", False)
+        for item in view.children
+    )
 
 
 async def test_member_copy_keeps_technical_errors_out_of_intake(
@@ -947,8 +1013,7 @@ async def test_legacy_header_refreshes_to_compact_reference(staff_env: SimpleNam
     reply = await e.ops.staff_action(e.guild, 21, 200, 300, "claim")
     assert reply == "Claimed by <@21>."
     embed = e.header.edit.call_args.kwargs["embed"]
-    assert embed.footer.text.startswith("Ref: ")
-    assert len(embed.footer.text) == 27
+    assert embed.footer.text is None
     assert any(
         field.name == "Status" and field.value == "Claimed by <@21>" for field in embed.fields
     )
@@ -995,3 +1060,20 @@ async def test_transcript_copy_and_reference_round_trip(
         assert "incomplete" in reply
         assert "Keep the ticket channel." in reply
         assert label == f"Incomplete · Export #{export.id}. Keep this channel."
+
+
+async def test_topic_cleanup_failure_preserves_private_marker(staff_env: SimpleNamespace) -> None:
+    e = staff_env
+    original = e.channel.edit.side_effect
+
+    async def edit(**kwargs: object) -> MagicMock:
+        if "topic" in kwargs:
+            raise discord.Forbidden(MagicMock(status=403, reason="Forbidden"), "cannot edit topic")
+        return cast(MagicMock, await original(**kwargs))
+
+    e.channel.edit.side_effect = edit
+    reply = await e.ops.staff_action(e.guild, 21, 200, 300, "claim")
+    assert reply == "Claimed by <@21>."
+    assert e.channel.topic == "marwie:ticket:v2:" + e.record.operation_marker
+    assert e.header.embeds[0].footer.text is None
+    assert (await e.repo.get(1, e.record.id)).status == "claimed"
