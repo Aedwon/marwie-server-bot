@@ -155,11 +155,11 @@ class TicketService:
         normalized_label = label.strip()
         normalized_description = description.strip()
         if not _TICKET_KEY.fullmatch(normalized_key):
-            raise ValueError("Ticket type key must use lowercase letters, numbers, `_` or `-`.")
+            raise ValueError("Use lowercase letters, numbers, `_` or `-` for the topic key.")
         if not normalized_label:
-            raise ValueError("Ticket type label is required.")
+            raise ValueError("Enter a topic label.")
         if not normalized_description:
-            raise ValueError("Ticket type description is required.")
+            raise ValueError("Enter a topic description.")
         async with self.guild_lock(guild_id) if session is None else nullcontext():
             return await self.repository.upsert_type(
                 guild_id,

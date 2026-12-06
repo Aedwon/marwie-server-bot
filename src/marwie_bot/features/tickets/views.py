@@ -21,9 +21,7 @@ class TicketTypeSelect(discord.ui.Select):
             )
             for item in ticket_types[:25]
         ]
-        super().__init__(
-            placeholder="Choose a ticket type", min_values=1, max_values=1, options=options
-        )
+        super().__init__(placeholder="Choose a topic", min_values=1, max_values=1, options=options)
 
     async def callback(self, interaction: discord.Interaction) -> None:
         if self._on_select is None:
@@ -65,7 +63,7 @@ class TicketPanelView(discord.ui.View):
 
 class TicketCloseModal(discord.ui.Modal, title="Close ticket"):
     reason = discord.ui.TextInput(  # type: ignore[var-annotated]
-        label="Reason", max_length=1000, required=False
+        label="Reason", placeholder="Optional reason for closing.", max_length=1000, required=False
     )
 
     def __init__(self, *, on_close: TicketValueCallback | None = None) -> None:
@@ -138,10 +136,16 @@ class TicketControlsView(discord.ui.View):
 TicketIntakeCallback = Callable[[discord.Interaction, int, int, str, str, str], Awaitable[None]]
 
 
-class TicketIntakeModal(discord.ui.Modal, title="Open support ticket"):
-    subject = discord.ui.TextInput(label="Subject", min_length=1, max_length=100)  # type: ignore[var-annotated]
+class TicketIntakeModal(discord.ui.Modal, title="Open a ticket"):
+    subject = discord.ui.TextInput(
+        label="Subject", placeholder="What do you need help with?", min_length=1, max_length=100
+    )  # type: ignore[var-annotated]
     description = discord.ui.TextInput(
-        label="Description", style=discord.TextStyle.paragraph, min_length=1, max_length=1000
+        label="Description",
+        placeholder="Include relevant details, steps, or links.",
+        style=discord.TextStyle.paragraph,
+        min_length=1,
+        max_length=1000,
     )  # type: ignore[var-annotated]
 
     def __init__(
@@ -161,7 +165,7 @@ class TicketIntakeModal(discord.ui.Modal, title="Open support ticket"):
     async def on_submit(self, interaction: discord.Interaction) -> None:
         if interaction.user.id != self.actor_id or interaction.guild_id != self.guild_id:
             await interaction.response.send_message(
-                "This ticket form belongs to another interaction.", ephemeral=True
+                "This form belongs to another interaction. Open your own form.", ephemeral=True
             )
             return
         await self.callback(
@@ -201,7 +205,7 @@ class TicketPersistentSelect(discord.ui.Select):
             raise ValueError("The persistent ticket panel requires 1-25 enabled topics.")
         super().__init__(
             custom_id="marwie:ticket:type:v2",
-            placeholder="Choose a support topic",
+            placeholder="Choose a topic",
             options=[
                 discord.SelectOption(
                     label=item.label[:80], value=item.key, description=item.description[:100]
@@ -222,7 +226,9 @@ class TicketPersistentPanel(discord.ui.View):
 
 
 class StaffCloseModal(discord.ui.Modal, title="Close ticket"):
-    reason = discord.ui.TextInput(label="Reason", required=False, max_length=1000)  # type: ignore[var-annotated]
+    reason = discord.ui.TextInput(
+        label="Reason", placeholder="Optional reason for closing.", required=False, max_length=1000
+    )  # type: ignore[var-annotated]
 
     def __init__(
         self,
@@ -244,7 +250,7 @@ class StaffCloseModal(discord.ui.Modal, title="Close ticket"):
             or interaction.channel_id != self.channel_id
         ):
             await interaction.response.send_message(
-                "This ticket form belongs to another interaction.", ephemeral=True
+                "This form belongs to another interaction. Open your own form.", ephemeral=True
             )
             return
         await self.callback(
@@ -257,7 +263,7 @@ class StaffContinueView(discord.ui.View):
         super().__init__(timeout=120)
         self.modal = modal
 
-    @discord.ui.button(label="Continue to close form", style=discord.ButtonStyle.danger)
+    @discord.ui.button(label="Continue", style=discord.ButtonStyle.danger)
     async def proceed(
         self, interaction: discord.Interaction, _: discord.ui.Button[discord.ui.View]
     ) -> None:

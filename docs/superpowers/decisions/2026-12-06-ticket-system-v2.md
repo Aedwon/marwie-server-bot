@@ -46,3 +46,7 @@ Prioritize realistic privacy, authorization, one-active-ticket integrity and tru
 ## Compact panel reference during live acceptance
 
 Keep the full marker in a shorter, lossless base64url representation in the panel footer. Recognize both legacy and compact forms, including disabled panels with no controls. This is only a display-format adjustment; do not change durable identities or recovery behavior.
+
+## Ticket copy polish during live acceptance
+
+Use short sentences and action-oriented recovery guidance; members get useful input errors, ticket references after a reserved creation, or a generic unavailable message instead of internal permission/configuration details. Admin errors retain exact repair actions. Display full recovery identities in compact footers, not truncated hashes; accept the prior formats during refresh/recovery. The operator-facing channel topic, configured topic labels/descriptions, and shared confirmation policy remain unchanged.

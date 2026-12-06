@@ -15,6 +15,16 @@ TICKET_TOPIC_PREFIX = "marwie:ticket:v2:"
 class TicketAccessError(ValueError):
     """Safe user-facing ticket configuration or permission failure."""
 
+    def __init__(self, message: str, *, member_message: str | None = None) -> None:
+        super().__init__(message)
+        self.member_message = (
+            member_message or "Tickets are temporarily unavailable. Contact staff."
+        )
+
+    @classmethod
+    def for_member(cls, message: str) -> TicketAccessError:
+        return cls(message, member_message=message)
+
 
 def is_ticket_topic(topic: object) -> bool:
     return isinstance(topic, str) and topic.startswith(TICKET_TOPIC_PREFIX)
@@ -91,9 +101,7 @@ def verify_create_overwrites(
     if not guild_permissions.administrator and required & ~(
         available.value | guild_permissions.value
     ):
-        raise TicketAccessError(
-            "Rob-bot lacks permissions to set the explicit ticket channel overwrites."
-        )
+        raise TicketAccessError("Rob-bot lacks permission to set all required channel overwrites.")
 
 
 def _verify_acl(
@@ -104,7 +112,7 @@ def _verify_acl(
     opener_id: int | None = None,
 ) -> dict[int, discord.PermissionOverwrite]:
     if channel.guild.id != guild.id or role.guild.id != guild.id or bot.guild.id != guild.id:
-        raise TicketAccessError("Ticket resources must belong to this server.")
+        raise TicketAccessError("Choose ticket resources from this server.")
     if role.id == guild.id:
         raise TicketAccessError("The support role cannot be @everyone.")
     allowed = {guild.id, role.id, bot.id}
@@ -117,15 +125,13 @@ def _verify_acl(
         or default.view_channel is not False
         or channel.permissions_for(guild.default_role).view_channel
     ):
-        raise TicketAccessError("The channel must explicitly deny @everyone access.")
+        raise TicketAccessError("Explicitly deny View Channel for @everyone.")
     for target_id, overwrite in acl.items():
         if target_id not in allowed and overwrite.pair()[0].value:
-            raise TicketAccessError(
-                "The channel has unrelated permission grants. Review its access."
-            )
+            raise TicketAccessError("Remove unrelated access grants from this channel.")
     support_permissions = channel.permissions_for(role)
     if not (support_permissions.view_channel and support_permissions.read_message_history):
-        raise TicketAccessError("The support role cannot read this channel.")
+        raise TicketAccessError("Allow the support role to view the channel and read history.")
     bot_permissions = channel.permissions_for(bot)
     if not (
         bot_permissions.view_channel
@@ -133,7 +139,9 @@ def _verify_acl(
         and bot_permissions.read_message_history
         and bot_permissions.embed_links
     ):
-        raise TicketAccessError("Rob-bot cannot read and post in this channel.")
+        raise TicketAccessError(
+            "Allow Rob-bot to view the channel, read history and send messages."
+        )
     return acl
 
 
@@ -145,7 +153,7 @@ def verify_log_access(
 ) -> None:
     _verify_acl(channel, guild, role, bot)
     if not channel.permissions_for(bot).attach_files:
-        raise TicketAccessError("Rob-bot cannot upload transcript files.")
+        raise TicketAccessError("Allow Rob-bot to attach files in the transcript log.")
 
 
 def verify_ticket_access(
@@ -165,17 +173,19 @@ def verify_ticket_access(
         or member_acl.view_channel is not (not closed)
         or member_acl.send_messages is not (not closed)
     ):
-        raise TicketAccessError("The opener permissions do not match the ticket state.")
+        raise TicketAccessError("Check the opener's channel permissions against the ticket state.")
     if not closed and member_acl.read_message_history is not True:
-        raise TicketAccessError("The opener cannot read ticket history.")
+        raise TicketAccessError("Allow the opener to read message history.")
     role_acl = acl.get(role.id)
     if role_acl is None or role_acl.view_channel is not True or role_acl.send_messages is not True:
-        raise TicketAccessError("The support role must have explicit ticket access.")
+        raise TicketAccessError(
+            "Explicitly allow View Channel and Send Messages for the support role."
+        )
     if not channel.permissions_for(role).send_messages:
-        raise TicketAccessError("The support role cannot reply.")
+        raise TicketAccessError("Allow the support role to send messages.")
     bot_permissions = channel.permissions_for(bot)
     if not (bot_permissions.manage_channels and bot_permissions.manage_roles):
-        raise TicketAccessError("Rob-bot cannot manage this ticket's permissions.")
+        raise TicketAccessError("Allow Rob-bot to manage the ticket channel and its permissions.")
     if opener is not None and not (
         opener.guild_permissions.administrator or guild.owner_id == opener.id
     ):
@@ -186,7 +196,7 @@ def verify_ticket_access(
             or (not closed and not effective.send_messages and not opener.is_timed_out())
         ):
             raise TicketAccessError(
-                "The opener's effective permissions do not match the ticket state."
+                "The opener's effective access does not match the ticket state."
             )
 
 
@@ -237,7 +247,7 @@ class TicketPrivacy:
         except discord.NotFound:
             return None
         if not isinstance(found, discord.TextChannel) or found.guild.id != guild.id:
-            raise TicketAccessError("Ticket channel is not a text channel in this server.")
+            raise TicketAccessError("Choose a text channel in this server.")
         return found
 
     async def setup(self, guild: discord.Guild, *, reviewed: bool = True) -> TicketSetup:
@@ -251,27 +261,21 @@ class TicketPrivacy:
             ResourceKey.TICKET_PANEL,
         )
         if any(key not in mappings for key in required):
-            raise TicketAccessError(
-                "Configure ticket category, panel, logs and support role first."
-            )
+            raise TicketAccessError("Set the ticket category, panel, log channel and support role.")
         category_id, role_id, log_id, panel_id = (mappings[key] for key in required)
         if role_id == guild.id or len({category_id, log_id, panel_id}) != 3:
             raise TicketAccessError(
-                "Ticket category, panel and log must be distinct; choose a support role."
+                "Use separate category, panel and log resources, and a support role other than @everyone."
             )
         if mappings.get(ResourceKey.MESSAGE_LOG) == log_id:
-            raise TicketAccessError(
-                "Ticket transcripts cannot use the general message-log channel."
-            )
+            raise TicketAccessError("Use a separate channel for ticket transcripts.")
         state = await self.repository.guild_state(guild.id)
         if reviewed and (
             state is None
             or (state.approved_role_id, state.approved_log_id, state.approved_category_id)
             != (role_id, log_id, category_id)
         ):
-            raise TicketAccessError(
-                "An administrator must review ticket access with /ticket repair."
-            )
+            raise TicketAccessError("Run `/ticket repair` with `review-access`.")
         roles = {role.id: role for role in await guild.fetch_roles()}
         role = roles.get(role_id)
         if role is None or role.guild.id != guild.id:
@@ -286,7 +290,7 @@ class TicketPrivacy:
         except discord.NotFound as error:
             raise TicketAccessError("The configured ticket category is missing.") from error
         if not isinstance(category, discord.CategoryChannel) or category.guild.id != guild.id:
-            raise TicketAccessError("Configure a valid ticket category.")
+            raise TicketAccessError("Choose a valid ticket category.")
         logs = await self.channel(guild, log_id)
         panel = await self.channel(guild, panel_id)
         if logs is None or panel is None:
@@ -296,10 +300,10 @@ class TicketPrivacy:
             permissions.manage_channels and permissions.manage_roles and permissions.view_channel
         ):
             raise TicketAccessError(
-                "Rob-bot cannot create and manage channels in the ticket category."
+                "Allow Rob-bot to create and manage channels in the ticket category."
             )
         if not (role.mentionable or permissions.mention_everyone):
-            raise TicketAccessError("The support role cannot be notified.")
+            raise TicketAccessError("Allow Rob-bot to mention the support role.")
         verify_log_access(logs, guild, role, bot)
         protected = await self.repository.protected_channel_ids(guild.id)
         if panel.id in protected or log_id in await self.repository.ticket_channel_ids(guild.id):
@@ -339,20 +343,20 @@ class TicketPrivacy:
         log_id = mappings.get(ResourceKey.TICKET_LOGS)
         state = await self.repository.guild_state(guild.id)
         if log_id is None or state is None or state.approved_log_id != log_id:
-            raise TicketAccessError("The transcript destination requires administrator review.")
+            raise TicketAccessError("Review transcript log access with `/ticket repair`.")
         if log_id in {
             mappings.get(ResourceKey.MESSAGE_LOG),
             mappings.get(ResourceKey.TICKET_PANEL),
             mappings.get(ResourceKey.TICKET_CATEGORY),
         }:
-            raise TicketAccessError(
-                "The transcript destination conflicts with another channel mapping."
-            )
+            raise TicketAccessError("Choose a separate transcript log channel.")
         if log_id in await self.repository.ticket_channel_ids(guild.id):
-            raise TicketAccessError("The transcript destination is a retained ticket channel.")
+            raise TicketAccessError("Choose a log channel outside existing tickets.")
         logs = await self.channel(guild, log_id)
         if logs is None or is_ticket_topic(logs.topic):
-            raise TicketAccessError("The configured transcript log is missing or unsafe.")
+            raise TicketAccessError(
+                "The transcript log is missing or unsafe. Check its mapping and permissions."
+            )
         verify_log_access(logs, guild, staff.support_role, staff.bot)
         return TicketExportSetup(staff.support_role, staff.bot, logs)
 
@@ -378,7 +382,7 @@ class TicketPrivacy:
             any(role.id == setup.support_role.id for role in member.roles)
             or await self.administrator(guild, member)
         ):
-            raise TicketAccessError("The configured support role or Administrator is required.")
+            raise TicketAccessError("Only support staff and administrators can manage tickets.")
         return member
 
     async def review_access(self, guild: discord.Guild) -> TicketGuildRecord:
@@ -397,9 +401,7 @@ class TicketPrivacy:
             if record.status in ("deleted", "failed"):
                 continue
             if record.channel_id is None or record.pending_action is not None:
-                raise TicketAccessError(
-                    "Resolve pending ticket operations before reviewing changed access."
-                )
+                raise TicketAccessError("Resolve pending ticket actions before reviewing access.")
             channel = await self.channel(guild, record.channel_id)
             if channel is None:
                 raise TicketAccessError(f"Ticket #{record.id} needs missing-channel repair.")

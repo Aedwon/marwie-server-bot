@@ -223,7 +223,7 @@ class SQLAlchemyTicketRepository:
                     .where(TicketType.guild_id == guild_id, TicketType.enabled.is_(True))
                 )
                 if count is not None and count >= 25:
-                    raise ValueError("At most 25 ticket types may be enabled.")
+                    raise ValueError("You can enable up to 25 topics.")
             if model is None:
                 model = TicketType(
                     guild_id=guild_id, key=key, label=label, description=description, enabled=True
@@ -293,7 +293,7 @@ class SQLAlchemyTicketRepository:
                 )
             )
             if type_row is None:
-                raise ValueError("That ticket type is no longer available.")
+                raise ValueError("That topic is no longer available.")
             model = Ticket(
                 guild_id=guild_id,
                 opener_id=opener_id,

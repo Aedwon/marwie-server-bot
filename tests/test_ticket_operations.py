@@ -4,7 +4,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
@@ -108,7 +108,7 @@ async def test_panel_ambiguous_or_multiple_markers_never_repost(panel_env: Simpl
     await panel_env.repo.patch_guild(
         1, panel_channel_id=10, panel_marker=marker, panel_pending=True
     )
-    with pytest.raises(TicketAccessError, match="pending"):
+    with pytest.raises(TicketAccessError, match="unverified"):
         await panel_env.ops.refresh_panel(panel_env.guild)
     panel_env.channel.send.assert_not_awaited()
     embed = discord.Embed(title="Support tickets")
@@ -228,7 +228,7 @@ async def test_open_ticket_uses_one_explicit_private_create_and_durable_header(
     reply = await ops.open_ticket(
         guild, 20, panel["channel_id"], panel["message_id"], "help", "Subject", "Details"
     )
-    assert reply == "Created <#200>."
+    assert reply == "Ticket created: <#200>."
     repeated = await ops.open_ticket(
         guild, 20, panel["channel_id"], panel["message_id"], "help", "Subject", "Details"
     )
@@ -249,7 +249,7 @@ async def test_open_ticket_uses_one_explicit_private_create_and_durable_header(
 async def test_intake_rejects_stale_panel_and_paused_type_before_creation(
     panel_env: SimpleNamespace,
 ) -> None:
-    with pytest.raises(TicketAccessError, match="no longer current"):
+    with pytest.raises(TicketAccessError, match="outdated"):
         await panel_env.ops.open_ticket(panel_env.guild, 20, 10, 999, "help", "Subject", "Details")
     panel_env.guild.create_text_channel.assert_not_awaited()
     with pytest.raises(TicketAccessError, match="subject"):
@@ -455,7 +455,7 @@ async def test_export_verifies_all_parts_and_preserves_partial_attempt(
     assert export.message_count == 11
     assert export.capture_boundary == 11
     assert len(export.part_refs) > 1
-    assert "Keep the source" in reply if fail else "Transcript delivered" in reply
+    assert "Keep the ticket channel" in reply if fail else "Transcript saved" in reply
     assert sum("message_id" in part for part in export.part_refs) == len(sent)
     e.channel.delete.assert_not_awaited()
     before = logs.send.await_count
@@ -646,7 +646,7 @@ async def test_export_readback_failure_is_ambiguous_and_reconciles_without_repos
     assert await e.repo.retry_export(1, e.record.id) is None
     logs.fetch_message.side_effect = original
     reply = await e.ops.retry_transcript(e.guild, 21, 200, 300)
-    assert "Transcript delivered" in reply
+    assert "Transcript saved" in reply
     assert logs.send.await_count == 1
     assert len(await e.repo.exports_for_ticket(1, e.record.id)) == 1
 
@@ -752,7 +752,7 @@ async def test_confirmed_panel_retry_can_republish_an_absent_message(
     await e.repo.patch_guild(
         1, panel_channel_id=10, panel_marker="pending-marker", panel_pending=True
     )
-    with pytest.raises(TicketAccessError, match="pending"):
+    with pytest.raises(TicketAccessError, match="unverified"):
         await e.ops.refresh_panel(e.guild)
     e.channel.send.assert_not_awaited()
     result = await e.ops.refresh_panel(e.guild, retry_missing=True)
@@ -842,3 +842,156 @@ async def test_panel_unadopted_compact_disabled_panel_blocks_republication(
     with pytest.raises(TicketAccessError, match="Existing panels"):
         await e.ops.refresh_panel(e.guild)
     e.channel.send.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("legacy", "compact"),
+    [
+        ("marwie:ticket-header:v2:00112233445546778899aabbccddeeff", "Ref: ABEiM0RVRneImaq7zN3u_w"),
+        (
+            "marwie:ticket-export:v2:00112233445546778899aabbccddeeff:1",
+            "Ref: ABEiM0RVRneImaq7zN3u_w/1",
+        ),
+    ],
+)
+def test_compact_ticket_references_preserve_exact_legacy_identity(
+    legacy: str, compact: str
+) -> None:
+    from marwie_bot.features.tickets.operations import message_marker
+
+    message = MagicMock(spec=discord.Message)
+    message.embeds = [discord.Embed().set_footer(text=legacy)]
+    assert message_marker(message, legacy)
+    message.embeds = [discord.Embed().set_footer(text=compact)]
+    assert message_marker(message, legacy)
+    assert not message_marker(message, legacy.replace("001122", "ff1122"))
+    if legacy.endswith(":1"):
+        assert not message_marker(message, legacy[:-1] + "2")
+        assert not message_marker(message, legacy.replace("ticket-export", "ticket-header"))
+
+
+async def test_member_ticket_panel_and_forms_have_concise_copy(panel_env: SimpleNamespace) -> None:
+    from marwie_bot.features.tickets.views import (
+        StaffCloseModal,
+        StaffContinueView,
+        TicketIntakeModal,
+        TicketPersistentPanel,
+    )
+
+    e = panel_env
+    await e.repo.upsert_type(1, "general", "Helpdesk", "Questions for staff.")
+    e.ops.panel_view = lambda types: TicketPersistentPanel(types, AsyncMock())
+    embed, view = await e.ops._render_panel(e.guild, "00112233445546778899aabbccddeeff")
+    assert embed.title == "Support tickets"
+    assert embed.description == (
+        "Choose a topic to open a private ticket. Support staff and server administrators can read it."
+    )
+    assert embed.footer.text == "Panel: ABEiM0RVRneImaq7zN3u_w"
+    assert view is not None
+    assert view.children[0].placeholder == "Choose a topic"
+    assert view.children[0].options[0].label == "Helpdesk"
+    modal = TicketIntakeModal(20, 1, 10, 100, "general", AsyncMock())
+    assert modal.title == "Open a ticket"
+    assert modal.subject.placeholder == "What do you need help with?"
+    assert modal.description.placeholder == "Include relevant details, steps, or links."
+    assert modal.subject.required
+    assert modal.description.required
+    close = StaffCloseModal(21, 1, 200, 300, 1, AsyncMock())
+    assert close.title == "Close ticket"
+    assert not close.reason.required
+    assert close.reason.placeholder == "Optional reason for closing."
+    assert getattr(StaffContinueView(close).children[0], "label", None) == "Continue"
+    e.ops.features.get.return_value.enabled = False
+    embed, view = await e.ops._render_panel(e.guild, "00112233445546778899aabbccddeeff")
+    assert embed.description == "Tickets are temporarily unavailable. Contact staff."
+    assert view is None
+
+
+async def test_member_copy_keeps_technical_errors_out_of_intake(
+    panel_env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from marwie_bot.features.tickets.cog import TicketsCog
+
+    e = panel_env
+    bot = MagicMock()
+    bot.settings.cutover_read_only = False
+    cog = TicketsCog(bot, e.ops.tickets, e.resources, e.ops.features, e.ops)
+    interaction = MagicMock(spec=discord.Interaction)
+    interaction.guild = e.guild
+    interaction.guild_id = 1
+    interaction.channel_id = 10
+    interaction.message.id = 999
+    interaction.user.id = 20
+    interaction.response.defer = AsyncMock()
+    interaction.response.send_message = AsyncMock()
+    interaction.followup.send = AsyncMock()
+    await cog.select_topic(interaction, "general")
+    assert (
+        interaction.response.send_message.call_args.args[0]
+        == "This panel is outdated. Use the latest ticket panel."
+    )
+    error = TicketAccessError("The transcript destination conflicts with another channel mapping.")
+    monkeypatch.setattr(e.ops, "open_ticket", AsyncMock(side_effect=error))
+    await cog.submit_intake(interaction, 10, 999, "general", "Subject", "Details")
+    assert (
+        interaction.followup.send.call_args.args[0]
+        == "Tickets are temporarily unavailable. Contact staff."
+    )
+    assert str(error) == "The transcript destination conflicts with another channel mapping."
+
+
+async def test_legacy_header_refreshes_to_compact_reference(staff_env: SimpleNamespace) -> None:
+    from marwie_bot.features.tickets.operations import message_marker
+
+    e = staff_env
+    reply = await e.ops.staff_action(e.guild, 21, 200, 300, "claim")
+    assert reply == "Claimed by <@21>."
+    embed = e.header.edit.call_args.kwargs["embed"]
+    assert embed.footer.text.startswith("Ref: ")
+    assert len(embed.footer.text) == 27
+    assert any(
+        field.name == "Status" and field.value == "Claimed by <@21>" for field in embed.fields
+    )
+    e.header.embeds = [embed]
+    assert message_marker(e.header, "marwie:ticket-header:v2:" + e.record.operation_marker)
+    reply = await e.ops.staff_action(e.guild, 21, 200, 300, "close")
+    assert reply == "Ticket closed. Keep this channel until the transcript is verified."
+    embed = e.header.edit.call_args.kwargs["embed"]
+    assert any(
+        field.name == "Transcript" and field.value == "Pending. Keep this channel."
+        for field in embed.fields
+    )
+
+
+@pytest.mark.parametrize("complete", [True, False])
+async def test_transcript_copy_and_reference_round_trip(
+    staff_env: SimpleNamespace, complete: bool
+) -> None:
+    from marwie_bot.features.tickets.operations import message_marker
+
+    e = staff_env
+    _logs, sent = await prepare_export(e)
+    e.ops.message_content = complete
+    reply = await e.ops.process_export(e.guild, e.record.id)
+    export = (await e.repo.exports_for_ticket(1, e.record.id))[-1]
+    assert export.status == "delivered"
+    assert export.coverage == ("complete" if complete else "incomplete")
+    assert sent
+    for i, msg in enumerate(sent.values(), 1):
+        assert isinstance(msg, SimpleNamespace)
+        embed = msg.embeds[0]
+        assert embed.title == f"Ticket #{e.record.id} · Transcript {i}/{len(sent)}"
+        assert embed.footer.text.startswith("Ref: ")
+        assert message_marker(
+            cast(discord.Message, msg), f"marwie:ticket-export:v2:{export.marker}:{i}"
+        )
+    header = e.header.edit.call_args.kwargs["embed"]
+    label = next(field.value for field in header.fields if field.name == "Transcript")
+    if complete:
+        assert "Transcript saved" in reply
+        assert label.startswith(f"Saved · Export #{export.id}")
+        assert "save attachments" in label
+    else:
+        assert "incomplete" in reply
+        assert "Keep the ticket channel." in reply
+        assert label == f"Incomplete · Export #{export.id}. Keep this channel."

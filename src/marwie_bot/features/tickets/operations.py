@@ -44,30 +44,49 @@ logger = logging.getLogger(__name__)
 PANEL_PREFIX = "marwie:ticket-panel:v2:"
 PANEL_COMPACT_PREFIX = "Panel: "
 HEADER_PREFIX = "marwie:ticket-header:v2:"
+EXPORT_PREFIX = "marwie:ticket-export:v2:"
 NO_MENTIONS = discord.AllowedMentions.none()
 PANEL_HISTORY_LIMIT = 500
 
 
+def display_marker(marker: str) -> str:
+    prefix, value = "", ""
+    for candidate in (PANEL_PREFIX, HEADER_PREFIX, EXPORT_PREFIX):
+        if marker.startswith(candidate):
+            prefix, value = candidate, marker.removeprefix(candidate)
+            break
+    if not prefix:
+        return marker
+    suffix = ""
+    if prefix == EXPORT_PREFIX:
+        value, sep, part = value.partition(":")
+        if not sep or not part.isascii() or not part.isdecimal() or part.startswith("0"):
+            return marker
+        suffix = "/" + part
+    try:
+        raw = bytes.fromhex(value)
+    except ValueError:
+        return marker
+    if len(raw) != 16 or raw.hex() != value:
+        return marker
+    label = PANEL_COMPACT_PREFIX if prefix == PANEL_PREFIX else "Ref: "
+    return label + urlsafe_b64encode(raw).decode("ascii").rstrip("=") + suffix
+
+
+def footer_matches(text: str | None, marker: str) -> bool:
+    return text in (marker, display_marker(marker))
+
+
 def message_marker(message: discord.Message, marker: str) -> bool:
-    return any(embed.footer.text == marker for embed in message.embeds)
+    return any(footer_matches(embed.footer.text, marker) for embed in message.embeds)
 
 
 def panel_footer(marker: str) -> str:
-    # Preserve every bit of the durable UUID and the exact legacy format for
-    # noncanonical markers. No shortened hashes or persisted-state changes.
-    try:
-        raw = bytes.fromhex(marker)
-    except ValueError:
-        return PANEL_PREFIX + marker
-    if len(raw) != 16 or raw.hex() != marker:
-        return PANEL_PREFIX + marker
-    return PANEL_COMPACT_PREFIX + urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    return display_marker(PANEL_PREFIX + marker)
 
 
 def panel_marker_matches(message: discord.Message, marker: str) -> bool:
-    return message_marker(message, panel_footer(marker)) or message_marker(
-        message, PANEL_PREFIX + marker
-    )
+    return message_marker(message, PANEL_PREFIX + marker)
 
 
 def has_control(message: discord.Message, *ids: str) -> bool:
@@ -120,11 +139,9 @@ class TicketOperations:
         }
         panel_id = mappings.get(ResourceKey.TICKET_PANEL)
         if panel_id is None:
-            raise TicketAccessError("Configure the ticket panel channel first.")
+            raise TicketAccessError("Set the ticket panel channel first.")
         if panel_id in await self.repo.protected_channel_ids(guild.id):
-            raise TicketAccessError(
-                "The panel cannot be posted in a ticket or historical transcript log."
-            )
+            raise TicketAccessError("Choose a panel channel outside tickets and transcript logs.")
         if any(
             panel_id == mappings.get(key)
             for key in (
@@ -133,12 +150,10 @@ class TicketOperations:
                 ResourceKey.TICKET_CATEGORY,
             )
         ):
-            raise TicketAccessError(
-                "The panel cannot share a sensitive ticket or general log destination."
-            )
+            raise TicketAccessError("Choose a separate channel for the ticket panel.")
         channel = await self.privacy.channel(guild, panel_id)
         if channel is None or is_ticket_topic(channel.topic):
-            raise TicketAccessError("The configured panel channel is missing or unsafe.")
+            raise TicketAccessError("The panel channel is missing or unsafe. Check its mapping.")
         if guild.me is None:
             raise TicketAccessError("Rob-bot membership is unavailable.")
         permissions = channel.permissions_for(guild.me)
@@ -148,7 +163,7 @@ class TicketOperations:
             and permissions.embed_links
             and permissions.read_message_history
         ):
-            raise TicketAccessError("Rob-bot cannot read and post in the panel channel.")
+            raise TicketAccessError("Allow Rob-bot to read and post in the panel channel.")
         return channel
 
     async def _render_panel(
@@ -156,7 +171,7 @@ class TicketOperations:
     ) -> tuple[discord.Embed, discord.ui.View | None]:
         types = await self.tickets.list_types(guild.id)
         enabled = (await self.features.get(guild.id, FeatureName.TICKETS, fresh=True)).enabled
-        reason = "Ticket intake is temporarily unavailable. Contact server staff."
+        reason = "Tickets are temporarily unavailable. Contact staff."
         view = None
         if enabled and 0 < len(types) <= 25 and self.panel_view is not None:
             try:
@@ -165,7 +180,7 @@ class TicketOperations:
                 pass
             else:
                 view = self.panel_view(types)
-                reason = "Choose a topic to open a private support ticket. All configured support staff and server administrators may have access."
+                reason = "Choose a topic to open a private ticket. Support staff and server administrators can read it."
         embed = discord.Embed(
             title="Support tickets", description=reason, color=discord.Color.blurple()
         )
@@ -182,7 +197,7 @@ class TicketOperations:
             count += 1
             if count > PANEL_HISTORY_LIMIT:
                 raise TicketAccessError(
-                    "Panel history is too large to prove absence. Use /ticket repair adopt-panel with the message ID."
+                    "Too many messages to check for panels. Use `/ticket repair` with `adopt-panel` and the message ID."
                 )
             if not self._author(guild, message):
                 continue
@@ -225,7 +240,7 @@ class TicketOperations:
             if state is not None and state.panel_channel_id not in (None, channel.id):
                 if state.panel_pending:
                     raise TicketAccessError(
-                        "A pending panel exists in the old channel. Repair it before remapping."
+                        "Repair the pending panel in the old channel before changing its mapping."
                     )
                 assert state.panel_channel_id is not None
                 old = await self.privacy.channel(guild, state.panel_channel_id)
@@ -233,7 +248,7 @@ class TicketOperations:
                     previous = await self._fetch_message(old, state.panel_message_id)
                     if previous is not None:
                         raise TicketAccessError(
-                            f"The old panel still exists ({previous.id}). Retire it manually before posting in the new channel."
+                            f"The old panel still exists ({previous.id}). Remove it before posting in the new channel."
                         )
             if state is not None and state.panel_channel_id == channel.id:
                 if state.panel_message_id is not None:
@@ -241,7 +256,7 @@ class TicketOperations:
                     if message is not None:
                         if not self._author(guild, message) or not state.panel_marker:
                             raise TicketAccessError(
-                                "The stored panel identity cannot be verified. Use administrator repair."
+                                "Could not verify the saved panel. Use `/ticket repair`."
                             )
                         marked = panel_marker_matches(message, state.panel_marker)
                         if not marked and not (
@@ -249,7 +264,7 @@ class TicketOperations:
                             and has_control(message, "marwie:ticket:open", "marwie:ticket:type:v2")
                         ):
                             raise TicketAccessError(
-                                "The stored panel identity cannot be verified. Use administrator repair."
+                                "Could not verify the saved panel. Use `/ticket repair`."
                             )
                         result = await self._edit_panel(guild, channel, message, state.panel_marker)
                         if state.panel_pending:
@@ -261,12 +276,12 @@ class TicketOperations:
                     matches, others = await self._scan_panel(guild, channel, state.panel_marker)
                     if len(matches) > 1 or (matches and others):
                         raise TicketAccessError(
-                            "Multiple panels found. Inspect and retire duplicates before repair."
+                            "Multiple panels found. Inspect and remove duplicates before repair."
                         )
                     if not matches:
                         if not retry_missing or others:
                             raise TicketAccessError(
-                                "Panel publication is pending or ambiguous. Inspect the channel before repair."
+                                "Panel publication is unverified. Inspect the channel before using `/ticket repair`."
                             )
                         # An administrator explicitly retried after inspection. Old controls
                         # remain unusable unless their exact message becomes canonical.
@@ -283,13 +298,13 @@ class TicketOperations:
                 if matches or others:
                     ids = ", ".join(str(m.id) for m in matches + others)
                     raise TicketAccessError(
-                        f"Existing panels found ({ids[:500]}). Use /ticket repair adopt-panel."
+                        f"Existing panels found ({ids[:500]}). Use `/ticket repair` with `adopt-panel`."
                     )
                 marker = uuid4().hex
                 if not await self.repo.begin_panel(
                     guild.id, channel.id, marker, state.version if state else None
                 ):
-                    raise TicketAccessError("Panel state changed. Retry refresh.")
+                    raise TicketAccessError("The panel changed. Refresh it again.")
             embed, view = await self._render_panel(guild, marker)
             try:
                 if view is None:
@@ -303,12 +318,10 @@ class TicketOperations:
             except (discord.Forbidden, discord.NotFound) as error:
                 await self.repo.patch_guild(guild.id, panel_pending=False)
                 raise TicketAccessError(
-                    "Discord rejected panel publication. Fix channel permissions and retry."
+                    "Discord rejected the panel. Check permissions and retry."
                 ) from error
             if not self._author(guild, message) or not panel_marker_matches(message, marker):
-                raise TicketAccessError(
-                    "Panel publication could not be verified. Use administrator repair."
-                )
+                raise TicketAccessError("Could not verify the panel. Use `/ticket repair`.")
             await self.repo.patch_guild(guild.id, panel_message_id=message.id, panel_pending=False)
             return {"channel_id": channel.id, "message_id": message.id}
 
@@ -318,9 +331,7 @@ class TicketOperations:
             channel = await self._panel_channel(guild)
             message = await self._fetch_message(channel, message_id)
             if message is None or not self._author(guild, message):
-                raise TicketAccessError(
-                    "The selected panel is not a Rob-bot message in the configured channel."
-                )
+                raise TicketAccessError("Choose a Rob-bot panel in the configured channel.")
             state = await self.repo.guild_state(guild.id)
             pending_here = bool(
                 state and state.panel_pending and state.panel_channel_id == channel.id
@@ -343,13 +354,9 @@ class TicketOperations:
                     )
                 )
             ):
-                raise TicketAccessError(
-                    "The pending panel must be reconciled before adopting another message."
-                )
+                raise TicketAccessError("Resolve the pending panel before using another message.")
             if not matching and not recognized:
-                raise TicketAccessError(
-                    "The selected message has no recognized ticket panel control."
-                )
+                raise TicketAccessError("Choose a message with a recognized ticket panel.")
             marker = state.panel_marker if state and (matching or pending_here) else uuid4().hex
             assert marker is not None
             # Persist intent before editing, so a lost response is recoverable.
@@ -375,7 +382,7 @@ class TicketOperations:
                 or record.status not in ("open", "claimed", "closed")
                 or record.pending_action
             ):
-                raise TicketAccessError("This ticket is not eligible for header adoption.")
+                raise TicketAccessError("This ticket cannot adopt a header in its current state.")
             channel = await self.privacy.channel(guild, record.channel_id)
             if channel is None:
                 raise TicketAccessError("The ticket channel is missing.")
@@ -407,7 +414,7 @@ class TicketOperations:
                     )
                 )
             ):
-                raise TicketAccessError("Select a Rob-bot ticket header from this ticket channel.")
+                raise TicketAccessError("Choose a Rob-bot header in this ticket's channel.")
             marker = record.operation_marker or uuid4().hex
             pending = await self.repo.patch_ticket(
                 guild.id,
@@ -417,9 +424,9 @@ class TicketOperations:
                 pending_phase="header_adoption",
             )
             if pending is None:
-                raise TicketAccessError("Ticket state changed; retry repair.")
+                raise TicketAccessError("The ticket changed. Retry repair.")
             embed = message.embeds[0].copy()
-            embed.set_footer(text=HEADER_PREFIX + marker)
+            embed.set_footer(text=display_marker(HEADER_PREFIX + marker))
             await message.edit(
                 embed=embed,
                 view=self.staff_view(record) if self.staff_view else None,
@@ -435,7 +442,7 @@ class TicketOperations:
                 )
                 is None
             ):
-                raise TicketAccessError("Header adoption is pending verification.")
+                raise TicketAccessError("The header change is unverified. Retry repair.")
 
     async def is_current_panel(self, guild_id: int, channel_id: int, message_id: int) -> bool:
         state = await self.repo.guild_state(guild_id)
@@ -451,24 +458,28 @@ class TicketOperations:
     ) -> None:
         self.writable()
         if not await self.is_current_panel(guild_id, channel_id, message_id):
-            raise TicketAccessError(
-                "This ticket panel is no longer current. Use the current panel."
+            raise TicketAccessError.for_member(
+                "This panel is outdated. Use the latest ticket panel."
             )
         resource = await self.resources.get(guild_id, ResourceKey.TICKET_PANEL)
         if resource is None or resource.discord_id != channel_id:
-            raise TicketAccessError("The ticket panel changed. Ask staff to refresh it.")
+            raise TicketAccessError.for_member(
+                "The ticket panel is outdated. Ask staff to refresh it."
+            )
         if not (await self.features.get(guild_id, FeatureName.TICKETS, fresh=True)).enabled:
-            raise TicketAccessError("Ticket intake is paused. Contact server staff.")
+            raise TicketAccessError.for_member(
+                "Tickets are temporarily unavailable. Contact staff."
+            )
         types = await self.tickets.list_types(guild_id)
         if len(types) > 25 or not any(item.key == type_key for item in types):
-            raise TicketAccessError("This topic is unavailable. Ask staff to refresh the panel.")
+            raise TicketAccessError.for_member(
+                "This topic is unavailable. Choose another or contact staff."
+            )
 
     async def _patch(self, record: TicketRecord, **values: Any) -> TicketRecord:
         updated = await self.repo.patch_ticket(record.guild_id, record.id, record.version, **values)
         if updated is None:
-            raise TicketAccessError(
-                f"Ticket #{record.id} changed. Retry or ask an administrator to repair it."
-            )
+            raise TicketAccessError(f"Ticket #{record.id} changed. Retry or ask an administrator.")
         return updated
 
     async def _marked_channels(
@@ -494,7 +505,7 @@ class TicketOperations:
             count += 1
             if count > PANEL_HISTORY_LIMIT:
                 raise TicketAccessError(
-                    "Header search is incomplete. Use administrator repair with the exact message ID."
+                    "Could not check all headers. Use `/ticket repair` with `adopt-header` and the message ID."
                 )
             if self._author(guild, message) and message_marker(message, HEADER_PREFIX + marker):
                 matches.append(message)
@@ -509,13 +520,13 @@ class TicketOperations:
             return discord.utils.escape_mentions(discord.utils.escape_markdown(value))
 
         embed = discord.Embed(
-            title=f"Ticket #{record.id}: {safe(topic.label)}"[:256],
+            title=f"Ticket #{record.id} · {safe(topic.label)}"[:256],
             description=f"**Subject:** {safe(record.subject)}\n\n{safe(record.description)}",
             color=discord.Color.blurple(),
         )
         embed.add_field(name="Opened by", value=f"<@{record.opener_id}>", inline=True)
-        embed.add_field(name="Status", value="Open · unclaimed", inline=True)
-        embed.set_footer(text=HEADER_PREFIX + record.operation_marker)
+        embed.add_field(name="Status", value="Open", inline=True)
+        embed.set_footer(text=display_marker(HEADER_PREFIX + record.operation_marker))
         return embed
 
     async def _fresh_open_channel(
@@ -560,7 +571,7 @@ class TicketOperations:
         matches = await self._marked_channels(guild, record)
         if len(matches) > 1:
             raise TicketAccessError(
-                f"Multiple channels match ticket #{record.id}. Preserve their contents and ask an administrator to repair it."
+                f"Multiple channels match ticket #{record.id}. Keep their contents and ask an administrator."
             )
         if record.channel_id is None:
             if not matches:
@@ -589,13 +600,13 @@ class TicketOperations:
                     if not await self._marked_channels(guild, record):
                         await self.repo.fail_reservation(guild.id, record.id, record.version)
                         raise TicketAccessError(
-                            "Discord rejected ticket creation. Contact server staff."
+                            "Discord rejected ticket creation. Contact staff."
                         ) from error
                     raise TicketAccessError(f"Ticket #{record.id} requires repair.") from error
                 matches = await self._marked_channels(guild, record)
                 if len(matches) != 1:
                     raise TicketAccessError(
-                        f"Ticket #{record.id} channel creation could not be uniquely verified. Ask an administrator to repair it."
+                        f"Could not identify a unique channel for ticket #{record.id}. Ask an administrator."
                     )
             channel = await self.privacy.channel(guild, matches[0].id)
             if (
@@ -627,9 +638,7 @@ class TicketOperations:
             channel = await self.privacy.channel(guild, record.channel_id)
             if channel is None:
                 await self.repo.mark_deleted(record.channel_id)
-                raise TicketAccessError(
-                    "The pending ticket channel was deleted. Open a new ticket."
-                )
+                raise TicketAccessError("The pending channel was deleted. Open a new ticket.")
         if (
             channel.category_id != setup.category.id
             or channel.topic != TICKET_TOPIC_PREFIX + marker
@@ -672,11 +681,11 @@ class TicketOperations:
                         record, pending_phase="channel_attached", notification_status="failed"
                     )
                 raise TicketAccessError(
-                    f"Ticket #{record.id} exists but its opening notification failed. Contact staff for repair."
+                    f"Ticket #{record.id} exists, but staff were not notified. Contact staff."
                 ) from error
         else:
             raise TicketAccessError(
-                f"Ticket #{record.id} header publication is ambiguous. Ask an administrator to inspect it."
+                f"Ticket #{record.id} header publication is unverified. Ask an administrator to inspect it."
             )
         if not self._author(guild, header) or not message_marker(header, HEADER_PREFIX + marker):
             raise TicketAccessError(f"Ticket #{record.id} header could not be verified.")
@@ -709,55 +718,66 @@ class TicketOperations:
         self.writable()
         subject, description = subject.strip(), description.strip()
         if not 1 <= len(subject) <= 100 or not 1 <= len(description) <= 1000:
-            raise TicketAccessError(
-                "Enter a subject of 1-100 and a description of 1-1,000 characters."
+            raise TicketAccessError.for_member(
+                "Enter a subject (1-100 characters) and description (1-1,000 characters)."
             )
         async with self.tickets.guild_lock(guild.id):
             await self.validate_selection(guild.id, panel_channel_id, panel_message_id, type_key)
             setup = await self.privacy.setup(guild)
             if setup.panel.id != panel_channel_id:
-                raise TicketAccessError("The configured ticket panel changed.")
+                raise TicketAccessError.for_member(
+                    "The ticket panel changed. Use the latest panel."
+                )
             opener = await self.privacy.member(guild, actor_id)
             if opener is None:
-                raise TicketAccessError("Your server membership could not be verified.")
+                raise TicketAccessError.for_member(
+                    "Could not verify your server membership. Contact staff."
+                )
             topic = next(
                 (item for item in await self.tickets.list_types(guild.id) if item.key == type_key),
                 None,
             )
             if topic is None:
-                raise TicketAccessError("This topic is no longer enabled.")
+                raise TicketAccessError.for_member(
+                    "This topic is no longer available. Choose another."
+                )
             for _ in range(2):
                 reservation = await self.repo.reserve(
                     guild.id, actor_id, type_key, setup.support_role.id, subject, description
                 )
                 record = reservation.ticket
                 if reservation.conflict or record is None:
-                    raise TicketAccessError(
-                        "Multiple existing tickets require administrator repair before opening another."
+                    raise TicketAccessError.for_member(
+                        "Multiple tickets are linked to your account. Contact staff."
                     )
                 if reservation.created:
                     try:
                         opened = await self._resume_create_locked(
                             guild, record, setup, opener, topic
                         )
-                    except discord.HTTPException:
+                    except TicketAccessError as error:
                         raise TicketAccessError(
-                            f"Ticket #{record.id} creation is pending verification. Contact staff with this reference."
+                            str(error),
+                            member_message=f"Ticket #{record.id} needs attention. Contact staff with this number.",
+                        ) from error
+                    except discord.HTTPException:
+                        raise TicketAccessError.for_member(
+                            f"Ticket #{record.id} creation is pending verification. Contact staff with this number."
                         ) from None
                     suffix = (
                         ""
                         if opened.notification_status == "sent"
-                        else " Staff notification could not be verified; contact staff if needed."
+                        else " Staff may not have received a notification."
                     )
-                    return f"Created <#{opened.channel_id}>.{suffix}"
+                    return f"Ticket created: <#{opened.channel_id}>.{suffix}"
                 if record.channel_id is None:
-                    return f"Ticket #{record.id} is already pending. Contact staff with this reference."
+                    return f"Ticket #{record.id} is pending. Contact staff with this number."
                 channel = await self.privacy.channel(guild, record.channel_id)
                 if channel is None:
                     await self.repo.mark_deleted(record.channel_id)
                     continue
                 if record.status not in ("open", "claimed") or record.pending_action:
-                    return f"Ticket #{record.id} has a pending operation. Contact staff with this reference."
+                    return f"Ticket #{record.id} needs attention. Contact staff with this number."
                 verify_ticket_access(
                     channel,
                     guild,
@@ -768,7 +788,7 @@ class TicketOperations:
                     opener=opener,
                 )
                 return f"You already have an active ticket: <#{channel.id}>."
-            raise TicketAccessError("Ticket state changed. Please retry.")
+            raise TicketAccessError.for_member("The ticket changed. Try again.")
 
     async def release_creation(self, guild: discord.Guild, ticket_id: int, actor_id: int) -> None:
         """Explicit administrator repair after inspecting Discord for an unadopted channel."""
@@ -787,11 +807,11 @@ class TicketOperations:
                 or record.pending_phase not in ("reserved", "creating")
             ):
                 raise TicketAccessError(
-                    "Only a pending creation with no attached channel can be released."
+                    "Only a pending creation without an attached channel can be released."
                 )
             if record.pending_phase != "reserved":
                 raise TicketAccessError(
-                    "Creation may already have reached Discord. Keep the uncertain reservation and reconcile any matching channel."
+                    "Discord may already have created the channel. Keep the reservation and recover any matching channel."
                 )
             # A cache miss, Forbidden, or a partial search is never proof of absence.
             marker = TICKET_TOPIC_PREFIX + record.operation_marker
@@ -801,7 +821,7 @@ class TicketOperations:
                 for channel in channels
             ):
                 raise TicketAccessError(
-                    "A possible ticket channel exists. Preserve it and reconcile creation."
+                    "A possible ticket channel exists. Keep it and retry repair."
                 )
             if (
                 await self.repo.fail_reservation(
@@ -809,7 +829,7 @@ class TicketOperations:
                 )
                 is None
             ):
-                raise TicketAccessError("Ticket state changed. Retry administrator repair.")
+                raise TicketAccessError("The ticket changed. Retry repair.")
 
     async def recover_creation(
         self, guild: discord.Guild, ticket_id: int, *, actor_id: int | None = None
@@ -822,12 +842,12 @@ class TicketOperations:
                     raise TicketAccessError("Administrator permission is required.")
             record = await self.repo.get(guild.id, ticket_id)
             if record is None or record.status != "provisioning":
-                raise TicketAccessError("No pending ticket creation was found.")
+                raise TicketAccessError("No pending creation found.")
             setup = await self.privacy.setup(guild)
             opener = await self.privacy.member(guild, record.opener_id)
             if opener is None:
                 raise TicketAccessError(
-                    "The ticket opener is no longer a member. Review the reservation manually."
+                    "The ticket opener left the server. Review the reservation."
                 )
             topic = next(
                 (
@@ -842,7 +862,7 @@ class TicketOperations:
                 or not (await self.features.get(guild.id, FeatureName.TICKETS, fresh=True)).enabled
             ):
                 raise TicketAccessError(
-                    "Intake or this topic is paused. The pending ticket is preserved."
+                    "Tickets or this topic are paused. The pending ticket is kept."
                 )
             await self._resume_create_locked(
                 guild, record, setup, opener, topic, retry_header=actor_id is not None
@@ -865,16 +885,16 @@ class TicketOperations:
             or record.guild_id != guild.id
             or record.status not in ("open", "claimed", "closed")
         ):
-            raise TicketAccessError("This is not an available ticket.")
+            raise TicketAccessError("This ticket is unavailable.")
         if record.support_role_id != setup.support_role.id:
-            raise TicketAccessError("Ticket access requires administrator review.")
+            raise TicketAccessError("An administrator must review ticket access.")
         if record.pending_action:
             raise TicketAccessError(
                 f"Ticket #{record.id} has a pending operation. Ask an administrator to repair it."
             )
         if record.header_message_id != header_id or not record.operation_marker:
             raise TicketAccessError(
-                "This ticket header is not current. Use the canonical header or administrator repair."
+                "This header is outdated. Use the current ticket header or `/ticket repair`."
             )
         channel = await self.privacy.channel(guild, channel_id)
         if channel is None:
@@ -897,7 +917,7 @@ class TicketOperations:
             or not message_marker(header, HEADER_PREFIX + record.operation_marker)
         ):
             raise TicketAccessError(
-                "The ticket header cannot be verified. Ask an administrator to repair it."
+                "Could not verify the ticket header. Ask an administrator to repair it."
             )
         return record, setup, channel, opener, header
 
@@ -986,7 +1006,7 @@ class TicketOperations:
             )
         except TicketAccessError as error:
             raise TicketAccessError(
-                f"Ticket #{record.id} access change remains pending. Ask an administrator to repair it."
+                f"Ticket #{record.id} access change is pending. Ask an administrator to repair it."
             ) from error
         return fresh
 
@@ -1024,14 +1044,15 @@ class TicketOperations:
             embed = next(
                 item.copy()
                 for item in header.embeds
-                if item.footer.text == HEADER_PREFIX + record.operation_marker
+                if footer_matches(item.footer.text, HEADER_PREFIX + record.operation_marker)
             )
+            embed.set_footer(text=display_marker(HEADER_PREFIX + record.operation_marker))
             for index in range(len(embed.fields) - 1, -1, -1):
                 if embed.fields[index].name in ("Status", "Transcript"):
                     embed.remove_field(index)
             status = record.status.capitalize()
             if record.claimed_by and record.status != "closed":
-                status += f" · assigned to <@{record.claimed_by}>"
+                status += f" by <@{record.claimed_by}>"
             if record.pending_action:
                 status += f" · {record.pending_action} pending"
             embed.add_field(name="Status", value=status, inline=True)
@@ -1040,11 +1061,16 @@ class TicketOperations:
                 latest = exports[-1] if exports else None
                 state = latest.status if latest else "pending"
                 if state == "delivered" and latest and latest.coverage == "complete":
-                    label = f"Transcript delivered · export #{latest.id}. Compare current history and preserve attachments before manual deletion."
-                elif state in ("failed", "ambiguous", "delivered"):
-                    label = f"Transcript incomplete/failed · export #{latest.id if latest else '?'}; keep the channel."
+                    label = f"Saved · Export #{latest.id}\nCheck history and save attachments before deleting."
+                elif latest and state in ("failed", "ambiguous", "delivered"):
+                    outcome = {
+                        "failed": "Save failed",
+                        "ambiguous": "Unverified",
+                        "delivered": "Incomplete",
+                    }[state]
+                    label = f"{outcome} · Export #{latest.id}. Keep this channel."
                 else:
-                    label = "Transcript pending; keep the channel."
+                    label = "Pending. Keep this channel."
                 embed.add_field(name="Transcript", value=label, inline=False)
             view = self.staff_view(record) if self.staff_view is not None else None
             await header.edit(embed=embed, view=view, allowed_mentions=NO_MENTIONS)
@@ -1072,7 +1098,7 @@ class TicketOperations:
             done = await self.repo.finish_reopen(guild.id, record.id, record.version)
         if done is None:
             raise TicketAccessError(
-                f"Ticket #{record.id} access changed but finalization is pending. Use administrator repair."
+                f"Ticket #{record.id} access changed, but the update is pending. Use `/ticket repair`."
             )
         return done, await self._update_header_locked(guild, done, setup, fresh)
 
@@ -1093,38 +1119,36 @@ class TicketOperations:
                 guild, actor_id, channel_id, header_id
             )
             if version is not None and record.version != version:
-                raise TicketAccessError(
-                    "The ticket changed after confirmation. Open the control again."
-                )
+                raise TicketAccessError("The ticket changed. Open the form again.")
             if action == "claim":
                 if record.status == "closed" or record.opener_id == actor_id:
-                    raise TicketAccessError("Staff cannot claim this ticket.")
+                    raise TicketAccessError("You cannot claim a closed ticket or your own ticket.")
                 if record.claimed_by is not None:
                     return f"Already claimed by <@{record.claimed_by}>."
                 done = await self.repo.set_state(channel.id, "claimed", actor_id)
                 if done is None:
-                    raise TicketAccessError("The claim could not be confirmed.")
+                    raise TicketAccessError("Could not confirm the claim. Try again.")
                 updated = await self._update_header_locked(guild, done, setup, channel)
                 reply = f"Claimed by <@{done.claimed_by}>."
             elif action == "close":
                 if record.status == "closed":
-                    return "The ticket is already closed."
+                    return "This ticket is already closed."
                 pending = await self.repo.begin_close(
                     guild.id, record.id, record.version, actor_id, reason
                 )
                 if pending is None:
-                    raise TicketAccessError("The close could not be reserved.")
+                    raise TicketAccessError("Could not start closing the ticket. Try again.")
                 _, updated = await self._finish_access_locked(
                     guild, pending, setup, channel, opener
                 )
-                reply = "Ticket closed. Transcript pending; keep the channel."
+                reply = "Ticket closed. Keep this channel until the transcript is verified."
                 if opener is not None and (
                     opener.guild_permissions.administrator or guild.owner_id == opener.id
                 ):
                     reply += " Discord administrators can still access the channel."
             elif action == "reopen":
                 if record.status != "closed":
-                    raise TicketAccessError("Only a closed ticket can reopen.")
+                    raise TicketAccessError("Close the ticket before reopening it.")
                 if opener is None:
                     raise TicketAccessError("The opener is no longer a server member.")
                 pending = await self.repo.begin_reopen(
@@ -1132,15 +1156,15 @@ class TicketOperations:
                 )
                 if pending is None:
                     raise TicketAccessError(
-                        "Reopen blocked by another active ticket or pending transcript."
+                        "Cannot reopen: another active ticket or a pending transcript."
                     )
                 _, updated = await self._finish_access_locked(
                     guild, pending, setup, channel, opener
                 )
-                reply = "Ticket reopened. Prior closure history is preserved."
+                reply = "Ticket reopened."
             else:
                 raise TicketAccessError("Unknown ticket control.")
-            return reply if updated else reply + " Header update pending; use administrator repair."
+            return reply if updated else reply + " Header update pending. Use `/ticket repair`."
 
     async def _repair_header_locked(
         self,
@@ -1152,33 +1176,35 @@ class TicketOperations:
         retry_missing: bool = False,
     ) -> None:
         if not record.operation_marker or record.header_message_id is None:
-            raise TicketAccessError("Adopt the exact existing ticket header first.")
+            raise TicketAccessError(
+                "Use `/ticket repair` with `adopt-header` and the existing header's ID."
+            )
         if await self._update_header_locked(guild, record, setup, channel):
             return
         existing = await self._fetch_message(channel, record.header_message_id)
         if existing is not None:
             raise TicketAccessError(
-                "The stored header exists but cannot be verified or edited. Use exact header adoption."
+                "Could not verify or edit the saved header. Adopt it by message ID."
             )
         marker = record.operation_marker
         matches = await self._header_matches(guild, channel, marker)
         if len(matches) > 1:
             raise TicketAccessError(
-                "Multiple replacement headers found. Inspect and retire duplicates manually."
+                "Multiple replacement headers found. Inspect them before retiring duplicates."
             )
         if matches:
             header = matches[0]
         else:
             if record.pending_phase == "header_replacing" and not retry_missing:
                 raise TicketAccessError(
-                    "Header replacement is ambiguous. Inspect the channel before repair."
+                    "Header replacement is unverified. Inspect the channel before repair."
                 )
             record = await self._patch(record, pending_phase="header_replacing")
             embed = discord.Embed(
                 title=f"Ticket #{record.id}",
-                description="Recovered ticket header. See the channel history for the original intake.",
+                description="See earlier messages for the original request.",
             )
-            embed.set_footer(text=HEADER_PREFIX + marker)
+            embed.set_footer(text=display_marker(HEADER_PREFIX + marker))
             fresh = await self.privacy.channel(guild, channel.id)
             if fresh is None:
                 raise TicketAccessError("Ticket channel no longer exists.")
@@ -1200,12 +1226,12 @@ class TicketOperations:
             or not self._author(guild, confirmed)
             or not message_marker(confirmed, HEADER_PREFIX + marker)
         ):
-            raise TicketAccessError("Replacement header could not be verified.")
+            raise TicketAccessError("Could not verify the replacement header.")
         record = await self._patch(
             record, header_message_id=confirmed.id, pending_phase="header_update"
         )
         if not await self._update_header_locked(guild, record, setup, channel):
-            raise TicketAccessError("Replacement header needs another repair.")
+            raise TicketAccessError("Retry repair for the replacement header.")
 
     async def repair_ticket(
         self, guild: discord.Guild, ticket_id: int, actor_id: int | None = None
@@ -1265,10 +1291,10 @@ class TicketOperations:
             or record.status != "closed"
             or record.pending_action
         ):
-            raise TicketAccessError("Transcript requires a verified closed ticket.")
+            raise TicketAccessError("Verify that the ticket is closed before exporting.")
         setup = await self.privacy.export_setup(guild)
         if record.support_role_id != setup.support_role.id:
-            raise TicketAccessError("Transcript access needs administrator review.")
+            raise TicketAccessError("An administrator must review transcript access.")
         channel = await self.privacy.channel(guild, record.channel_id)
         if channel is None:
             await self.repo.mark_deleted(record.channel_id)
@@ -1287,7 +1313,7 @@ class TicketOperations:
 
     @staticmethod
     def _export_marker(export: TicketExportRecord, index: int) -> str:
-        return f"marwie:ticket-export:v2:{export.marker}:{index}"
+        return f"{EXPORT_PREFIX}{export.marker}:{index}"
 
     def _verify_part(
         self,
@@ -1313,7 +1339,7 @@ class TicketOperations:
         # Never resend an uncertain POST. Check the approved destination for exact bot-authored identities.
         if export.destination_id != setup.logs.id or not export.part_refs:
             raise TicketAccessError(
-                "The transcript destination or expected manifest changed; administrator repair is required."
+                "The transcript destination or file list changed. Use `/ticket repair`."
             )
         refs = [dict(part) for part in export.part_refs]
         matches: dict[int, dict[str, Any]] = {}
@@ -1329,12 +1355,14 @@ class TicketOperations:
                         message, self._export_marker(export, int(part["part"]))
                     ):
                         raise TicketAccessError(
-                            "A transcript marker has conflicting attachment metadata. Inspect the destination."
+                            "A transcript file does not match its reference. Check the log channel."
                         )
                     continue
                 index = int(part["part"])
                 if index in matches and matches[index]["message_id"] != match["message_id"]:
-                    raise TicketAccessError("Duplicate transcript parts need administrator review.")
+                    raise TicketAccessError(
+                        "Duplicate transcript files found. Ask an administrator to review them."
+                    )
                 matches[index] = match
         exhaustive = seen <= 5000
         complete = len(matches) == len(refs) and exhaustive
@@ -1350,7 +1378,7 @@ class TicketOperations:
             else ("unverified_delivery" if exhaustive else "search_incomplete"),
         )
         if updated is None:
-            raise TicketAccessError("Transcript status changed during verification.")
+            raise TicketAccessError("The transcript changed during verification. Retry.")
         return updated
 
     async def _refresh_export_header_locked(self, guild: discord.Guild, ticket_id: int) -> None:
@@ -1385,9 +1413,7 @@ class TicketOperations:
                 async with self.tickets.guild_lock(guild.id):
                     exports = await self.repo.exports_for_ticket(guild.id, ticket_id)
                     if not exports:
-                        raise TicketAccessError(
-                            "No transcript attempt exists. Use Retry transcript."
-                        )
+                        raise TicketAccessError("No transcript yet. Select **Retry transcript**.")
                     export = exports[-1]
                     if export.status in ("delivered", "failed"):
                         return self._export_reply(export)
@@ -1453,11 +1479,13 @@ class TicketOperations:
                             raise TicketAccessError("Transcript delivery state changed.")
                         part = refs[index]
                         embed = discord.Embed(
-                            title=f"Ticket #{ticket_id} transcript · {index + 1}/{len(refs)}",
-                            description=f"Export #{export.id}. Keep the source until staff verify history and preserve attachments.",
+                            title=f"Ticket #{ticket_id} · Transcript {index + 1}/{len(refs)}",
+                            description=f"Export #{export.id}. Check history and save attachments before deleting the ticket channel.",
                             color=discord.Color.dark_grey(),
                         )
-                        embed.set_footer(text=self._export_marker(export, index + 1))
+                        embed.set_footer(
+                            text=display_marker(self._export_marker(export, index + 1))
+                        )
                         accepted = False
                         try:
                             file = discord.File(io.BytesIO(data), filename=str(part["filename"]))
@@ -1528,7 +1556,7 @@ class TicketOperations:
                         error=None,
                     )
                     if updated is None:
-                        raise TicketAccessError("Transcript delivery could not be finalized.")
+                        raise TicketAccessError("Could not confirm transcript delivery.")
                     await self._refresh_export_header_locked(guild, ticket_id)
                     return self._export_reply(updated)
             except (discord.HTTPException, TicketAccessError, TranscriptCaptureError):
@@ -1554,16 +1582,19 @@ class TicketOperations:
                             await self._refresh_export_header_locked(guild, ticket_id)
                             return self._export_reply(updated)
                 raise TicketAccessError(
-                    "Transcript could not be verified. Keep the source and ask an administrator to repair it."
+                    "Could not verify the transcript. Keep the ticket channel and ask an administrator to repair it."
                 ) from None
 
     @staticmethod
     def _export_reply(export: TicketExportRecord) -> str:
         if export.status == "delivered" and export.coverage == "complete":
-            return f"Transcript delivered (export #{export.id}). Compare with current history and preserve needed attachment files before manual deletion."
+            return f"Transcript saved (export #{export.id}). Check history and save attachments before deleting the ticket channel."
         if export.status == "delivered":
-            return f"Transcript delivered but coverage is incomplete (export #{export.id}). Keep the source channel."
-        return f"Transcript {export.status} (export #{export.id}). Keep the source channel; use Retry transcript or administrator repair."
+            return f"Transcript saved with incomplete history (export #{export.id}). Keep the ticket channel."
+        status = {"capturing": "pending", "sending": "pending", "ambiguous": "unverified"}.get(
+            export.status, export.status
+        )
+        return f"Transcript {status} (export #{export.id}). Keep the ticket channel. Select **Retry transcript** or ask an administrator."
 
     async def retry_transcript(
         self, guild: discord.Guild, actor_id: int, channel_id: int, header_id: int
@@ -1572,12 +1603,12 @@ class TicketOperations:
         async with self.tickets.guild_lock(guild.id):
             record, _, _, _, _ = await self._staff_context(guild, actor_id, channel_id, header_id)
             if record.status != "closed":
-                raise TicketAccessError("Only a closed ticket can export.")
+                raise TicketAccessError("Close the ticket before exporting.")
             exports = await self.repo.exports_for_ticket(guild.id, record.id)
             if (
                 not exports or exports[-1].status in ("failed", "delivered")
             ) and await self.repo.retry_export(guild.id, record.id) is None:
-                raise TicketAccessError("A new transcript attempt could not be reserved.")
+                raise TicketAccessError("Could not start a new transcript. Try again.")
         return await self.process_export(guild, record.id)
 
     async def recover_missing(self, guild: discord.Guild) -> None:

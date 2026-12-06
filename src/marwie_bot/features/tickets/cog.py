@@ -29,20 +29,20 @@ logger = logging.getLogger(__name__)
 class TicketsCog(commands.Cog):
     ticket_type_group = app_commands.Group(
         name="ticket-type",
-        description="Manage ticket types.",
+        description="Manage support topics.",
         default_permissions=discord.Permissions(administrator=True),
         guild_only=True,
     )
     ticket_panel_group = app_commands.Group(
         name="ticket-panel",
-        description="Manage the ticket panel.",
+        description="Manage the support panel.",
         default_permissions=discord.Permissions(administrator=True),
         guild_only=True,
     )
 
     ticket_group = app_commands.Group(
         name="ticket",
-        description="Repair ticket state.",
+        description="Repair tickets.",
         default_permissions=discord.Permissions(administrator=True),
         guild_only=True,
     )
@@ -72,7 +72,7 @@ class TicketsCog(commands.Cog):
         )
         return True
 
-    @ticket_type_group.command(name="add", description="Add or update a ticket type.")
+    @ticket_type_group.command(name="add", description="Add or update a support topic.")
     @app_commands.checks.has_permissions(administrator=True)
     async def ticket_type_add(
         self,
@@ -96,10 +96,10 @@ class TicketsCog(commands.Cog):
             await interaction.response.send_message(str(error), ephemeral=True)
             return
         await interaction.response.send_message(
-            f"Ticket type `{record.key}` is ready.", ephemeral=True
+            f"Topic `{record.key}` saved. Run `/ticket-panel post` to refresh.", ephemeral=True
         )
 
-    @ticket_type_group.command(name="disable", description="Disable a ticket type.")
+    @ticket_type_group.command(name="disable", description="Disable a support topic.")
     @app_commands.checks.has_permissions(administrator=True)
     async def ticket_type_disable(
         self, interaction: discord.Interaction, key: app_commands.Range[str, 1, 32]
@@ -112,10 +112,14 @@ class TicketsCog(commands.Cog):
             )
             return
         changed = await self.tickets.disable_type(interaction.guild_id, str(key))
-        message = f"Disabled `{key}`." if changed else f"No ticket type `{key}` was found."
+        message = (
+            f"Topic `{key}` disabled. Run `/ticket-panel post` to refresh."
+            if changed
+            else f"No topic `{key}` found."
+        )
         await interaction.response.send_message(message, ephemeral=True)
 
-    @ticket_type_group.command(name="list", description="List enabled ticket types.")
+    @ticket_type_group.command(name="list", description="List enabled support topics.")
     @app_commands.checks.has_permissions(administrator=True)
     async def ticket_type_list(self, interaction: discord.Interaction) -> None:
         if interaction.guild_id is None:
@@ -124,14 +128,10 @@ class TicketsCog(commands.Cog):
             )
             return
         items = await self.tickets.list_types(interaction.guild_id)
-        text = "\n".join(f"`{item.key}` · **{item.label}** — {item.description}" for item in items)
-        await interaction.response.send_message(
-            text or "No ticket types configured.", ephemeral=True
-        )
+        text = "\n".join(f"**{item.label}** (`{item.key}`): {item.description}" for item in items)
+        await interaction.response.send_message(text or "No enabled topics.", ephemeral=True)
 
-    @ticket_panel_group.command(
-        name="post", description="Post or refresh the configured ticket panel."
-    )
+    @ticket_panel_group.command(name="post", description="Post or refresh the support panel.")
     @app_commands.checks.has_permissions(administrator=True)
     async def post_panel(self, interaction: discord.Interaction) -> None:
         if await self._maintenance_blocked(interaction):
@@ -144,7 +144,7 @@ class TicketsCog(commands.Cog):
             return
         if self.operations is None:
             await interaction.response.send_message(
-                "Ticket operations are unavailable.", ephemeral=True
+                "Ticket service is unavailable.", ephemeral=True
             )
             return
         await interaction.response.defer(ephemeral=True)
@@ -154,22 +154,22 @@ class TicketsCog(commands.Cog):
             await interaction.followup.send(str(error), ephemeral=True)
         except discord.HTTPException:
             await interaction.followup.send(
-                "Discord could not verify the panel. Use administrator repair.", ephemeral=True
+                "Could not verify the panel. Use `/ticket repair`.", ephemeral=True
             )
         else:
             await interaction.followup.send(
-                f"Ticket panel ready in <#{result['channel_id']}>.", ephemeral=True
+                f"Ticket panel ready: <#{result['channel_id']}>.", ephemeral=True
             )
 
-    @ticket_group.command(name="repair", description="Review or reconcile ticket state.")
+    @ticket_group.command(name="repair", description="Review access or repair tickets.")
     @app_commands.checks.has_permissions(administrator=True)
     @app_commands.choices(
         action=[
             app_commands.Choice(name="Review access", value="review-access"),
-            app_commands.Choice(name="Adopt panel", value="adopt-panel"),
-            app_commands.Choice(name="Adopt header", value="adopt-header"),
-            app_commands.Choice(name="Retry pending work", value="retry"),
-            app_commands.Choice(name="Release verified absent creation", value="release-creation"),
+            app_commands.Choice(name="Use existing panel", value="adopt-panel"),
+            app_commands.Choice(name="Use existing header", value="adopt-header"),
+            app_commands.Choice(name="Retry ticket or panel", value="retry"),
+            app_commands.Choice(name="Release unused reservation", value="release-creation"),
         ]
     )
     async def ticket_repair(
@@ -199,23 +199,23 @@ class TicketsCog(commands.Cog):
                 message is not None
                 and (message_id is None or message_id <= 0 or message_id >= 2**64)
             ):
-                raise TicketAccessError("Use positive decimal ticket and message IDs.")
+                raise TicketAccessError("Enter positive numeric ticket and message IDs.")
             if action == "review-access" and ticket is None and message is None:
                 async with self.tickets.guild_lock(guild.id):
                     await ops.privacy.review_access(guild)
-                reply = "Ticket access reviewed. Refresh the panel with /ticket-panel post."
+                reply = "Ticket access verified. Run `/ticket-panel post`."
             elif action == "adopt-panel" and ticket is None and message_id is not None:
                 result = await ops.adopt_panel(guild, message_id)
-                reply = f"Adopted panel {result['message_id']}. Retire old panels manually."
+                reply = f"Panel adopted ({result['message_id']}). Remove any other panels."
             elif action == "adopt-header" and ticket_id is not None and message_id is not None:
                 await ops.adopt_header(guild, ticket_id, message_id)
-                reply = f"Adopted header for ticket #{ticket_id}."
+                reply = f"Header adopted for ticket #{ticket_id}."
             elif action == "release-creation" and message is None and ticket_id is not None:
                 await ops.release_creation(guild, ticket_id, interaction.user.id)
-                reply = f"Ticket #{ticket_id} reservation released. No matching channel was found."
+                reply = f"Ticket #{ticket_id} reservation released. No channel found."
             elif action == "retry" and message is None and ticket_id is not None:
                 await ops.repair_ticket(guild, ticket_id, interaction.user.id)
-                reply = f"Ticket #{ticket_id} reconciled."
+                reply = f"Ticket #{ticket_id} repaired."
                 repaired = await ops.repo.get(guild.id, ticket_id)
                 if repaired is not None and repaired.status == "closed":
                     exports = await ops.repo.exports_for_ticket(guild.id, ticket_id)
@@ -228,18 +228,18 @@ class TicketsCog(commands.Cog):
                         reply += " " + await ops.process_export(guild, ticket_id)
             elif action == "retry" and message is None and ticket_id is None:
                 await ops.refresh_panel(guild, retry_missing=True)
-                reply = "Panel reconciled."
+                reply = "Panel repaired."
             else:
                 raise TicketAccessError(
-                    "Invalid action or ID combination. Use review-access, adopt-panel, adopt-header, retry or release-creation."
+                    "Invalid action or IDs. Supply only the IDs required by the selected action."
                 )
         except TicketAccessError as error:
             reply = str(error)
         except discord.HTTPException:
-            reply = "Discord could not verify this operation. No unverified state was reported as complete."
+            reply = "Could not confirm the Discord change. Inspect it before retrying."
         except Exception as error:
             logger.error("Ticket repair failed in guild %s (%s)", guild.id, type(error).__name__)
-            reply = "Ticket repair could not be verified. Contact an administrator."
+            reply = "Could not confirm the repair. Contact an administrator."
         await interaction.followup.send(reply, ephemeral=True)
 
     async def legacy_panel(self, interaction: discord.Interaction) -> None:
@@ -252,9 +252,9 @@ class TicketsCog(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         state = await ops.repo.guild_state(interaction.guild_id)
         if state and state.panel_channel_id and state.panel_message_id and not state.panel_pending:
-            text = f"Use the current support panel: https://discord.com/channels/{interaction.guild_id}/{state.panel_channel_id}/{state.panel_message_id}"
+            text = f"Use the [current ticket panel](https://discord.com/channels/{interaction.guild_id}/{state.panel_channel_id}/{state.panel_message_id})."
         else:
-            text = "The ticket panel is unavailable. Contact server staff."
+            text = "Tickets are temporarily unavailable. Contact staff."
         await interaction.followup.send(text, ephemeral=True)
 
     async def select_topic(self, interaction: discord.Interaction, type_key: str) -> None:
@@ -287,10 +287,10 @@ class TicketsCog(commands.Cog):
             )
         except TimeoutError:
             await interaction.response.send_message(
-                "Continue to the ticket form.", view=TicketContinueView(modal), ephemeral=True
+                "Ready to open your ticket.", view=TicketContinueView(modal), ephemeral=True
             )
         except TicketAccessError as error:
-            await interaction.response.send_message(str(error), ephemeral=True)
+            await interaction.response.send_message(error.member_message, ephemeral=True)
         else:
             await interaction.response.send_modal(modal)
 
@@ -307,7 +307,9 @@ class TicketsCog(commands.Cog):
         ops = self.operations
         guild = interaction.guild
         if ops is None or guild is None:
-            await interaction.followup.send("Ticket intake is unavailable.", ephemeral=True)
+            await interaction.followup.send(
+                "Tickets are temporarily unavailable. Contact staff.", ephemeral=True
+            )
             return
         try:
             reply = await ops.open_ticket(
@@ -320,14 +322,14 @@ class TicketsCog(commands.Cog):
                 description,
             )
         except TicketAccessError as error:
-            reply = str(error)
+            reply = error.member_message
         except discord.HTTPException:
-            reply = "Discord could not verify ticket creation. Contact server staff."
+            reply = "Could not confirm your ticket. Contact staff before retrying."
         except Exception as error:
             logger.error(
                 "Ticket intake failed in guild %s" + " (%s)", guild.id, type(error).__name__
             )
-            reply = "Ticket creation could not be verified. Contact server staff."
+            reply = "Could not confirm your ticket. Contact staff before retrying."
         await interaction.followup.send(
             reply, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
         )
@@ -341,13 +343,15 @@ class TicketsCog(commands.Cog):
             interaction.channel_id,
         )
         if ops is None or guild is None or channel_id is None or message is None:
-            await interaction.followup.send("Ticket controls are unavailable.", ephemeral=True)
+            await interaction.followup.send(
+                "Ticket controls are unavailable. Contact staff.", ephemeral=True
+            )
             return
         try:
             if action == "close":
                 record = await ops.staff_record(guild, interaction.user.id, channel_id, message.id)
                 if record.status not in ("open", "claimed"):
-                    raise TicketAccessError("Only an active ticket can close.")
+                    raise TicketAccessError("This ticket is not open.")
                 modal = StaffCloseModal(
                     interaction.user.id,
                     guild.id,
@@ -357,7 +361,7 @@ class TicketsCog(commands.Cog):
                     self.submit_close,
                 )
                 await interaction.followup.send(
-                    "Confirm the closure details.", view=StaffContinueView(modal), ephemeral=True
+                    "Close this ticket?", view=StaffContinueView(modal), ephemeral=True
                 )
                 return
             if action == "retry":
@@ -371,12 +375,12 @@ class TicketsCog(commands.Cog):
         except TicketAccessError as error:
             reply = str(error)
         except discord.HTTPException:
-            reply = "Discord could not verify this operation. Ask an administrator to repair it."
+            reply = "Could not confirm the change. Ask an administrator to repair it."
         except Exception as error:
             logger.error(
                 "Ticket staff action failed in guild %s" + " (%s)", guild.id, type(error).__name__
             )
-            reply = "Ticket operation could not be verified. Ask an administrator to repair it."
+            reply = "Could not confirm the change. Ask an administrator to repair it."
         await interaction.followup.send(
             reply, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
         )
@@ -392,7 +396,9 @@ class TicketsCog(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         ops, guild = self.operations, interaction.guild
         if ops is None or guild is None or interaction.channel_id != channel_id:
-            await interaction.followup.send("Ticket controls are unavailable.", ephemeral=True)
+            await interaction.followup.send(
+                "Ticket controls are unavailable. Contact staff.", ephemeral=True
+            )
             return
         try:
             reply = await ops.staff_action(
@@ -407,12 +413,12 @@ class TicketsCog(commands.Cog):
         except TicketAccessError as error:
             reply = str(error)
         except discord.HTTPException:
-            reply = "Discord could not verify this closure. Ask an administrator to repair it."
+            reply = "Could not confirm closure. Ask an administrator to repair it."
         except Exception as error:
             logger.error(
                 "Ticket close failed in guild %s" + " (%s)", guild.id, type(error).__name__
             )
-            reply = "Ticket closure could not be verified. Ask an administrator to repair it."
+            reply = "Could not confirm closure. Ask an administrator to repair it."
         await interaction.followup.send(
             reply, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
         )
@@ -453,7 +459,7 @@ class TicketsCog(commands.Cog):
 
     async def _disabled_control(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_message(
-            "Ticket controls are temporarily unavailable.", ephemeral=True
+            "Ticket controls are unavailable. Contact staff.", ephemeral=True
         )
 
     async def _disabled_close(self, interaction: discord.Interaction, reason: str) -> None:
@@ -543,7 +549,7 @@ class TicketsCog(commands.Cog):
         if await self._maintenance_blocked(interaction):
             return
         await interaction.response.send_message(
-            "This control is obsolete. Use the current ticket header or ask an administrator to adopt it.",
+            "This control is outdated. Use the current header or ask an administrator to adopt it.",
             ephemeral=True,
         )
 

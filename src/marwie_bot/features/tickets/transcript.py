@@ -32,7 +32,7 @@ def render_message(message: discord.Message) -> tuple[str, bool]:
     complete = isinstance(content, str)
     lines = [
         f"[{message.created_at.isoformat()}] Message {message.id} | Author {message.author} ({message.author.id})",
-        content if complete and content else "[no text content available]",
+        content if complete and content else "[No text available]",
     ]
     reference = message.reference
     if reference is not None:
@@ -41,9 +41,7 @@ def render_message(message: discord.Message) -> tuple[str, bool]:
         getattr(message, "message_snapshots", ())
         or getattr(getattr(reference, "type", None), "name", None) == "forward"
     ):
-        lines.append(
-            "Forwarded snapshot not included in this export; preserve the original message manually."
-        )
+        lines.append("Forwarded content is not included. Save the original message separately.")
         complete = False
     for attachment in message.attachments:
         lines.append(
@@ -74,7 +72,7 @@ async def capture_transcript(
     part_limit: int,
 ) -> TranscriptCapture:
     if part_limit < 1024:
-        raise TranscriptCaptureError("Upload limit too small.")
+        raise TranscriptCaptureError("The upload limit is too small.")
     parts: list[bytes] = []
     chunk = bytearray()
     total = 0
@@ -90,13 +88,13 @@ async def capture_transcript(
             chunk.extend(encoded)
             total += len(encoded)
             if total > MAX_CAPTURE_BYTES or len(parts) >= MAX_PARTS:
-                raise TranscriptCaptureError("Capture exceeds safe export capacity.")
+                raise TranscriptCaptureError("The transcript exceeds the export limit.")
 
     append(
         f"Ticket #{ticket_id} | channel {channel.id} | capture boundary {boundary}\n"
-        "Retrievable channel history only. Related threads and deleted messages may be absent.\n"
-        "Attachments are metadata and URLs, not preserved file bytes; links may expire.\n"
-        "Compare with current history and save needed attachments before manual deletion.\n\n"
+        "Retrievable history only. Threads and deleted messages may be missing.\n"
+        "Attachment metadata and links only. Files are not saved; links may expire.\n"
+        "Check history and save attachments before deleting the ticket channel.\n\n"
     )
     count, previous = 0, 0
     complete = content_available
@@ -106,7 +104,7 @@ async def capture_transcript(
         ):
             if not previous < message.id <= boundary:
                 raise TranscriptCaptureError(
-                    "History order or capture boundary could not be verified."
+                    "Could not verify message order or the capture boundary."
                 )
             rendered, available = render_message(message)
             append(rendered)

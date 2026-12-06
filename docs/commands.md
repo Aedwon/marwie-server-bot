@@ -660,6 +660,10 @@ Example: `/ticket repair action:review-access`.
 
 ### Related ticket controls
 
+The public selector reads **Choose a topic**. The intake form is **Open a ticket** with Subject and Description fields; the close confirmation uses **Continue** and an optional Reason. Ticket topic updates prompt the administrator to refresh with `/ticket-panel post`. The repair choices are Review access, Use existing panel, Use existing header, Retry ticket or panel, and Release unused reservation; the action values above are unchanged.
+
+Member errors explain the next action without exposing permission or configuration details; administrators still receive specific repair instructions. Compact recovery references remain in panel, header and transcript footers, and existing full references remain valid. The Transcript field distinguishes saved, incomplete, failed, unverified and pending; incomplete or unverified transcripts never authorize deletion.
+
 The panel and ticket buttons are Discord component interactions, not slash commands.
 
 ### Ticket V2 operation and cleanup
