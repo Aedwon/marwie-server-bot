@@ -42,3 +42,7 @@ Cost: integration against the actual local baseline requires new verification an
 ## Bounded release safety (owner direction after independent review 12094)
 
 Prioritize realistic privacy, authorization, one-active-ticket integrity and truthful transcript coverage. Explicit administrator retry of an absent panel/header is allowed after inspection; only a canonical message is actionable, and an uncertain repeat header does not ping staff again. An ambiguous create is not releasable merely because a channel listing is empty. Manual operational repair is preferred to new automation for rare deleted/remapped resources during unfinished operations. Preserve channels and evidence, pause intake if necessary, and seek owner-authorized targeted maintenance if the original resource cannot be restored. Native Discord administrators can change permissions outside the bot; immediate REST read-back minimizes the window but cannot make remote operations atomic. Do not claim exactly-once Discord side effects.
+
+## Compact panel reference during live acceptance
+
+Keep the full marker in a shorter, lossless base64url representation in the panel footer. Recognize both legacy and compact forms, including disabled panels with no controls. This is only a display-format adjustment; do not change durable identities or recovery behavior.

@@ -759,3 +759,86 @@ async def test_confirmed_panel_retry_can_republish_an_absent_message(
     assert result["message_id"] == 100
     e.channel.send.assert_awaited_once()
     assert not (await e.repo.guild_state(1)).panel_pending
+
+
+async def test_panel_compact_footer_refreshes_existing_legacy_message(
+    panel_env: SimpleNamespace,
+) -> None:
+    e = panel_env
+    marker = "00112233445546778899aabbccddeeff"
+    legacy = discord.Embed(title="Support tickets").set_footer(
+        text="marwie:ticket-panel:v2:" + marker
+    )
+    message = await e.channel.send(embed=legacy)
+    await e.repo.patch_guild(
+        1,
+        panel_channel_id=10,
+        panel_message_id=message.id,
+        panel_marker=marker,
+        panel_pending=False,
+    )
+    e.channel.send.reset_mock()
+    assert (await e.ops.refresh_panel(e.guild))["message_id"] == message.id
+    edited = message.edit.call_args.kwargs["embed"]
+    assert edited.footer.text == "Panel: ABEiM0RVRneImaq7zN3u_w"
+    assert len(edited.footer.text) == 29
+    message.embeds = [edited]
+    assert (await e.ops.refresh_panel(e.guild))["message_id"] == message.id
+    e.channel.send.assert_not_awaited()
+    assert (await e.repo.guild_state(1)).panel_marker == marker
+
+
+async def test_panel_compact_publication_and_pending_recovery(
+    panel_env: SimpleNamespace,
+) -> None:
+    e = panel_env
+    result = await e.ops.refresh_panel(e.guild)
+    msg = e.messages[result["message_id"]]
+    state = await e.repo.guild_state(1)
+    assert state is not None
+    assert state.panel_marker
+    assert msg.embeds[0].footer.text.startswith("Panel: ")
+    encoded = msg.embeds[0].footer.text.removeprefix("Panel: ")
+    assert len(encoded) == 22
+    from base64 import urlsafe_b64decode
+
+    assert urlsafe_b64decode(encoded + "==").hex() == state.panel_marker
+    await e.repo.patch_guild(1, panel_message_id=None, panel_pending=True)
+    e.channel.send.reset_mock()
+    assert (await e.ops.refresh_panel(e.guild))["message_id"] == msg.id
+    e.channel.send.assert_not_awaited()
+    assert not (await e.repo.guild_state(1)).panel_pending
+
+
+async def test_panel_mixed_marker_formats_still_block_duplicates(
+    panel_env: SimpleNamespace,
+) -> None:
+    e = panel_env
+    marker = "00112233445546778899aabbccddeeff"
+    await e.repo.patch_guild(1, panel_channel_id=10, panel_marker=marker, panel_pending=True)
+    compact = discord.Embed(title="Support tickets").set_footer(
+        text="Panel: ABEiM0RVRneImaq7zN3u_w"
+    )
+    legacy = discord.Embed(title="Support tickets").set_footer(
+        text="marwie:ticket-panel:v2:" + marker
+    )
+    await e.channel.send(embed=compact)
+    await e.channel.send(embed=legacy)
+    e.channel.send.reset_mock()
+    with pytest.raises(TicketAccessError, match="Multiple"):
+        await e.ops.refresh_panel(e.guild)
+    e.channel.send.assert_not_awaited()
+
+
+async def test_panel_unadopted_compact_disabled_panel_blocks_republication(
+    panel_env: SimpleNamespace,
+) -> None:
+    e = panel_env
+    compact = discord.Embed(title="Support tickets").set_footer(
+        text="Panel: ABEiM0RVRneImaq7zN3u_w"
+    )
+    await e.channel.send(embed=compact)
+    e.channel.send.reset_mock()
+    with pytest.raises(TicketAccessError, match="Existing panels"):
+        await e.ops.refresh_panel(e.guild)
+    e.channel.send.assert_not_awaited()

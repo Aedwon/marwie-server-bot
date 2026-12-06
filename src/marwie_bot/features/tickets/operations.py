@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+from base64 import urlsafe_b64encode
 from collections.abc import Callable
 from contextlib import suppress
 from typing import Any
@@ -41,6 +42,7 @@ from marwie_bot.features.tickets.transcript import (
 
 logger = logging.getLogger(__name__)
 PANEL_PREFIX = "marwie:ticket-panel:v2:"
+PANEL_COMPACT_PREFIX = "Panel: "
 HEADER_PREFIX = "marwie:ticket-header:v2:"
 NO_MENTIONS = discord.AllowedMentions.none()
 PANEL_HISTORY_LIMIT = 500
@@ -48,6 +50,24 @@ PANEL_HISTORY_LIMIT = 500
 
 def message_marker(message: discord.Message, marker: str) -> bool:
     return any(embed.footer.text == marker for embed in message.embeds)
+
+
+def panel_footer(marker: str) -> str:
+    # Preserve every bit of the durable UUID and the exact legacy format for
+    # noncanonical markers. No shortened hashes or persisted-state changes.
+    try:
+        raw = bytes.fromhex(marker)
+    except ValueError:
+        return PANEL_PREFIX + marker
+    if len(raw) != 16 or raw.hex() != marker:
+        return PANEL_PREFIX + marker
+    return PANEL_COMPACT_PREFIX + urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def panel_marker_matches(message: discord.Message, marker: str) -> bool:
+    return message_marker(message, panel_footer(marker)) or message_marker(
+        message, PANEL_PREFIX + marker
+    )
 
 
 def has_control(message: discord.Message, *ids: str) -> bool:
@@ -149,7 +169,7 @@ class TicketOperations:
         embed = discord.Embed(
             title="Support tickets", description=reason, color=discord.Color.blurple()
         )
-        embed.set_footer(text=PANEL_PREFIX + marker)
+        embed.set_footer(text=panel_footer(marker))
         return embed, view
 
     async def _scan_panel(
@@ -166,10 +186,11 @@ class TicketOperations:
                 )
             if not self._author(guild, message):
                 continue
-            if marker is not None and message_marker(message, PANEL_PREFIX + marker):
+            if marker is not None and panel_marker_matches(message, marker):
                 matching.append(message)
             elif has_control(message, "marwie:ticket:open", "marwie:ticket:type:v2") or any(
-                (embed.footer.text or "").startswith(PANEL_PREFIX) for embed in message.embeds
+                (embed.footer.text or "").startswith((PANEL_PREFIX, PANEL_COMPACT_PREFIX))
+                for embed in message.embeds
             ):
                 other.append(message)
         return matching, other
@@ -222,7 +243,7 @@ class TicketOperations:
                             raise TicketAccessError(
                                 "The stored panel identity cannot be verified. Use administrator repair."
                             )
-                        marked = message_marker(message, PANEL_PREFIX + state.panel_marker)
+                        marked = panel_marker_matches(message, state.panel_marker)
                         if not marked and not (
                             state.panel_pending
                             and has_control(message, "marwie:ticket:open", "marwie:ticket:type:v2")
@@ -284,9 +305,7 @@ class TicketOperations:
                 raise TicketAccessError(
                     "Discord rejected panel publication. Fix channel permissions and retry."
                 ) from error
-            if not self._author(guild, message) or not message_marker(
-                message, PANEL_PREFIX + marker
-            ):
+            if not self._author(guild, message) or not panel_marker_matches(message, marker):
                 raise TicketAccessError(
                     "Panel publication could not be verified. Use administrator repair."
                 )
@@ -310,7 +329,7 @@ class TicketOperations:
                 state
                 and state.panel_marker
                 and state.panel_channel_id == channel.id
-                and message_marker(message, PANEL_PREFIX + state.panel_marker)
+                and panel_marker_matches(message, state.panel_marker)
             )
             recognized = has_control(message, "marwie:ticket:open", "marwie:ticket:type:v2")
             if (
